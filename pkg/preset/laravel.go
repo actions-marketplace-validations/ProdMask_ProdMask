@@ -18,7 +18,7 @@ func (e *env) laravel() bool {
 		return false
 	}
 	pl := model.Platform{Name: lv, Label: "Laravel"}
-	if n, err := e.count("SELECT COUNT(*) FROM `migrations`"); err == nil {
+	if n, err := e.countOnline("SELECT COUNT(*) FROM `migrations`"); err == nil {
 		pl.Details = append(pl.Details, fmt.Sprintf("%d migrations", n))
 	}
 	e.res.Platforms = append(e.res.Platforms, pl)
@@ -50,16 +50,18 @@ func (e *env) laravel() bool {
 		e.action(t, "truncate", why)
 	}
 
-	if e.has("jobs", "queue") {
+	if e.off == nil && e.has("jobs", "queue") {
 		total, err := e.count("SELECT COUNT(*) FROM `jobs`")
 		if err != nil {
 			e.warn(fmt.Sprintf("could not count queued jobs: %s", dbconn.ErrorText(err)))
 		} else if total > 0 {
 			rows, _ := e.rows("SELECT queue, COUNT(*) FROM " + sample.QuoteIdent("jobs") + " GROUP BY queue ORDER BY COUNT(*) DESC LIMIT 5")
+			lead := fmt.Sprintf("%d queued jobs would run when a queue worker starts on staging", total)
+			rest := fmt.Sprintf(" (queues: %s)", topCounts(rows, 3))
 			e.sideEffect(model.SideEffect{
-				Platform: lv, Kind: "queued_jobs", Table: "jobs", Severity: model.SeverityMedium, Count: total,
-				Summary: fmt.Sprintf("%d queued jobs would run when a queue worker starts on staging (queues: %s)", total, topCounts(rows, 3)),
-				Fix:     "Empty the jobs table in the copy",
+				Platform: lv, Kind: "queued_jobs", Label: "run queued jobs", Table: "jobs", Severity: model.SeverityMedium,
+				Count: total, Lead: lead, Summary: lead + rest,
+				Fix: "Empty the jobs table in the copy",
 			})
 		}
 	}

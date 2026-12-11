@@ -36,7 +36,7 @@ func (e *env) magento() bool {
 		e.res.Prefixes = append(e.res.Prefixes, p)
 	}
 	pl := model.Platform{Name: mg, Label: "Magento 2", Prefix: p}
-	if e.has(p+"store", "store_id") {
+	if e.off == nil && e.has(p+"store", "store_id") {
 		if n, err := e.count("SELECT COUNT(*) FROM " + sample.QuoteIdent(p+"store") + " WHERE store_id > 0"); err == nil {
 			pl.Details = append(pl.Details, fmt.Sprintf("%d store views", n))
 		}
@@ -100,9 +100,9 @@ func (e *env) magento() bool {
 	e.rel(mg, p+"vault_payment_token", "customer_id", customers, "entity_id")
 	e.rel(mg, p+"customer_grid_flat", "entity_id", customers, "entity_id")
 
-	e.magentoPayments(p)
-	e.magentoEmail(p)
-	e.magentoCron(p)
+	e.online(func() { e.magentoPayments(p) })
+	e.online(func() { e.magentoEmail(p) })
+	e.online(func() { e.magentoCron(p) })
 	return true
 }
 
@@ -123,8 +123,8 @@ func (e *env) eavLabels(p string) func(string) string {
 	labels := map[string]string{}
 	attrs, types := p+"eav_attribute", p+"eav_entity_type"
 	if e.has(attrs, "attribute_id", "attribute_code", "entity_type_id") && e.has(types, "entity_type_id", "entity_type_code") {
-		rows, err := e.rows("SELECT a.attribute_id, a.attribute_code FROM " + sample.QuoteIdent(attrs) + " a JOIN " +
-			sample.QuoteIdent(types) + " t ON t.entity_type_id = a.entity_type_id " +
+		rows, err := e.eavRows(attrs, types, "SELECT a.attribute_id, a.attribute_code FROM "+sample.QuoteIdent(attrs)+" a JOIN "+
+			sample.QuoteIdent(types)+" t ON t.entity_type_id = a.entity_type_id "+
 			"WHERE t.entity_type_code IN ('customer', 'customer_address')")
 		if err != nil {
 			e.warn(fmt.Sprintf("could not read Magento attribute codes: %s", dbconn.ErrorText(err)))
@@ -173,10 +173,11 @@ func (e *env) magentoPayments(p string) {
 			continue
 		}
 		if live, known := liveMode(kv); known && live {
+			lead := fmt.Sprintf("Payment method %q is active in live mode", detect.ShowKey(m))
 			e.sideEffect(model.SideEffect{
-				Platform: mg, Kind: "payments", Table: cfg, Item: "payment/" + detect.ShowKey(m), Severity: model.SeverityHigh,
-				Summary: fmt.Sprintf("Payment method %q is active in live mode", detect.ShowKey(m)),
-				Fix:     "Switch it to sandbox or test mode and replace the live credentials in the copy",
+				Platform: mg, Kind: "payments", Label: "take live payments", Table: cfg, Item: "payment/" + detect.ShowKey(m),
+				Severity: model.SeverityHigh, Lead: lead, Summary: lead,
+				Fix: "Switch it to sandbox or test mode and replace the live credentials in the copy",
 			})
 		}
 	}
@@ -186,10 +187,11 @@ func (e *env) magentoEmail(p string) {
 	cfg := p + "core_config_data"
 	opts, err := e.rows("SELECT value FROM "+sample.QuoteIdent(cfg)+" WHERE path = ? AND scope = 'default'", "system/smtp/disable")
 	if err == nil && (len(opts) == 0 || !yes(opts[0][0])) {
+		lead := "Email sending is on (system/smtp/disable is not set)"
 		e.sideEffect(model.SideEffect{
-			Platform: mg, Kind: "email", Table: cfg, Item: "system/smtp/disable", Severity: model.SeverityMedium,
-			Summary: "Email sending is on (system/smtp/disable is not set)",
-			Fix:     "Set system/smtp/disable to 1 in the copy, or route mail to a catcher such as Mailpit",
+			Platform: mg, Kind: "email", Label: "send email", Table: cfg, Item: "system/smtp/disable",
+			Severity: model.SeverityMedium, Lead: lead, Summary: lead,
+			Fix: "Set system/smtp/disable to 1 in the copy, or route mail to a catcher such as Mailpit",
 		})
 	}
 	orders := p + "sales_order"
@@ -198,10 +200,12 @@ func (e *env) magentoEmail(p string) {
 		if err != nil {
 			e.warn(fmt.Sprintf("could not count queued order emails: %s", dbconn.ErrorText(err)))
 		} else if n > 0 {
+			// The whole sentence: "with asynchronous sending" says when they go.
+			lead := fmt.Sprintf("%d order emails are queued; with asynchronous sending, staging cron would send them to customers", n)
 			e.sideEffect(model.SideEffect{
-				Platform: mg, Kind: "email", Table: orders, Severity: model.SeverityHigh, Count: n,
-				Summary: fmt.Sprintf("%d order emails are queued; with asynchronous sending, staging cron would send them to customers", n),
-				Fix:     "Set send_email = 0 on unsent orders in the copy",
+				Platform: mg, Kind: "email", Label: "email customers", Table: orders, Severity: model.SeverityHigh,
+				Count: n, Lead: lead, Summary: lead,
+				Fix: "Set send_email = 0 on unsent orders in the copy",
 			})
 		}
 	}
@@ -218,9 +222,11 @@ func (e *env) magentoCron(p string) {
 		return
 	}
 	rows, _ := e.rows("SELECT job_code, COUNT(*) FROM " + q + " WHERE status = 'pending' GROUP BY job_code ORDER BY COUNT(*) DESC LIMIT 5")
+	lead := fmt.Sprintf("%d pending cron jobs would run on staging", total)
+	rest := fmt.Sprintf(" (most common: %s)", topCounts(rows, 3))
 	e.sideEffect(model.SideEffect{
-		Platform: mg, Kind: "scheduled_jobs", Table: t, Severity: model.SeverityMedium, Count: total,
-		Summary: fmt.Sprintf("%d pending cron jobs would run on staging (most common: %s)", total, topCounts(rows, 3)),
-		Fix:     "Empty cron_schedule in the copy and keep cron off until the copy is checked",
+		Platform: mg, Kind: "scheduled_jobs", Label: "run cron jobs", Table: t, Severity: model.SeverityMedium,
+		Count: total, Lead: lead, Summary: lead + rest,
+		Fix: "Empty cron_schedule in the copy and keep cron off until the copy is checked",
 	})
 }

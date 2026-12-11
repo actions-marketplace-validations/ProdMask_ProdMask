@@ -77,7 +77,7 @@ go build -o prodmask ./cmd/prodmask
 The image `ghcr.io/prodmask/prodmask` holds the same release, for linux/amd64 and linux/arm64. Pin a version, as you would in CI:
 
 ```bash
-docker run --rm ghcr.io/prodmask/prodmask:0.15.0 version
+docker run --rm ghcr.io/prodmask/prodmask:0.17.0 version
 ```
 
 To reach a database on your own machine:
@@ -90,14 +90,14 @@ Pass the password from your shell with `-e PRODMASK_PASSWORD`, so it isn't typed
 
 ```bash
 PRODMASK_PASSWORD='…' docker run --rm --network host -e PRODMASK_PASSWORD \
-  ghcr.io/prodmask/prodmask:0.15.0 scan --dsn 'mysql://prodmask_ro@127.0.0.1:3306/shop'
+  ghcr.io/prodmask/prodmask:0.17.0 scan --dsn 'mysql://prodmask_ro@127.0.0.1:3306/shop'
 ```
 
 The report goes to standard output. For a file, mount a folder at `/work` and, on Linux, run as yourself so the file is yours:
 
 ```bash
 docker run --rm --network host -e PRODMASK_PASSWORD --user "$(id -u):$(id -g)" -v "$PWD:/work" \
-  ghcr.io/prodmask/prodmask:0.15.0 scan --dsn 'mysql://prodmask_ro@127.0.0.1:3306/shop' \
+  ghcr.io/prodmask/prodmask:0.17.0 scan --dsn 'mysql://prodmask_ro@127.0.0.1:3306/shop' \
   --format markdown --out report.md
 ```
 
@@ -130,6 +130,8 @@ With no DSN at all, the scan names a config it finds in the current folder.
 | Flag | Default | |
 |---|---|---|
 | `--project` | | read the database settings from the app's config in this folder, instead of `--dsn` |
+| `--dump` | | read this SQL dump file, plain or gzip, instead of a database (see [Check a dump file](#check-a-dump-file)) |
+| `--database` | | with `--dump`: the database to scan, when the file holds several |
 | `--format` | `text` | `text`, `markdown` or `json` |
 | `--out` | stdout | write the report to a file |
 | `--config-out` | | also write a starter masking config, `prodmask.yml` |
@@ -139,7 +141,7 @@ With no DSN at all, the scan names a config it finds in the current folder.
 | `--meta-sample-rows` | 3000 | rows sampled from a key/value table such as `wp_postmeta` that is too big to read whole (see below) |
 | `--no-samples` | | judge column names only and sample no rows; the platform checks still read settings rows, unless `--preset none` |
 | `--timeout` | `10s` | server-side limit for each statement |
-| `--verbose` | | also list low-confidence matches, inferred relationships and full evidence |
+| `--verbose` | | also list low-confidence matches and inferred relationships, and the evidence, kinds of data and side-effect sentences the report otherwise shortens |
 
 Exit status: 0 done, 1 error, 2 bad usage, 3 found something at or above `--fail-on`.
 
@@ -156,7 +158,7 @@ With `--fail-on high`, the build fails on a high or critical finding, such as a 
 The action runs the same scan in a workflow. Pin it to a release:
 
 ```yaml
-- uses: ProdMask/ProdMask@v0.15.0
+- uses: ProdMask/ProdMask@v0.17.0
   with:
     dsn: ${{ secrets.STAGING_DSN }}
     password: ${{ secrets.STAGING_DB_PASSWORD }}
@@ -175,7 +177,7 @@ The action runs the same scan in a workflow. Pin it to a release:
 To keep the report when a job in a private repository fails, upload it:
 
 ```yaml
-- uses: ProdMask/ProdMask@v0.15.0
+- uses: ProdMask/ProdMask@v0.17.0
   id: prodmask
   with:
     dsn: ${{ secrets.STAGING_DSN }}
@@ -198,7 +200,7 @@ The image also works as a job image, wherever a job runs its steps through a she
 ```yaml
 prodmask:
   image:
-    name: ghcr.io/prodmask/prodmask:0.15.0
+    name: ghcr.io/prodmask/prodmask:0.17.0
     entrypoint: [""]
   script:
     - prodmask scan --fail-on high
@@ -233,6 +235,18 @@ claude mcp add prodmask --env PRODMASK_DSN='mysql://agent:…@127.0.0.1:3306/sho
 ```
 
 Give the agent a login of its own that can only read, and point it at a prodmask Pro copy if you can: with `--copy`, a checked copy shows its masked values as stored. See [docs/coding-agents.md](docs/coding-agents.md) for what it does and doesn't catch, the limits, and the setup for each client.
+
+## Check a dump file
+
+`prodmask scan --dump` reads a SQL dump file, plain or gzip, in place of a database, and reports what a scan would find in it. Run it on the file your masking tool wrote, before the file goes anywhere. It needs no server.
+
+```bash
+prodmask scan --dump shop-masked.sql.gz --fail-on high
+```
+
+A finding is a shape: a masked value can look the same as a real one, and only a sample of rows is judged. A statement the reader couldn't read is listed in the report and fails `--fail-on`. See [docs/dump-check.md](docs/dump-check.md) for what it can't tell you, how to run it after `mysqldump`, gdpr-dump and myanon, and the exit statuses.
+
+The scan judges shapes. To count the real production values a dump still holds, use the leak check on it: `prodmask leak-check compare --dump`, with a hash file made from production (see [Check a staging database for real values](#check-a-staging-database-for-real-values)).
 
 ## What it does to your database
 
@@ -319,7 +333,7 @@ PRODMASK_TEST_DSN='root:…@tcp(127.0.0.1:3306)/' go test ./...
 
 With `PRODMASK_TEST_REQUIRE_ALL=1` as well (any value but `0` counts), a test that needs a server fails instead of skipping when `PRODMASK_TEST_DSN` isn't set.
 
-Their findings are compared with the golden files in `pkg/scan/testdata`. After a deliberate change, rewrite them with `go test ./pkg/scan -update`, with `PRODMASK_TEST_DSN` set, and review the diff line by line.
+Their findings and side effects are compared with the golden files in `pkg/scan/testdata`. After a deliberate change, rewrite them with `go test ./pkg/scan -update`, with `PRODMASK_TEST_DSN` set, and review the diff line by line. The reports have golden files of their own in `pkg/report/testdata`, which `go test ./pkg/report -update` rewrites with no server.
 
 The scanner engine lives in importable packages under `github.com/ProdMask/ProdMask/pkg/...`. The command line is `pkg/cli`, which other builds can add commands to; `cmd/prodmask` is a thin main on top.
 
