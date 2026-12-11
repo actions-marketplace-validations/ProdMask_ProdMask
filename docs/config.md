@@ -22,6 +22,7 @@ This page describes every section, which ones the starter config holds, and how 
 | `rules`, `keep`, `public` | no | rules by pattern, values to keep, and public fields |
 | `views` | no | views that read other schemas |
 | `rewrite_urls` | no | where a copied site's URLs point |
+| `evidence` | no | where a copy's signed evidence report goes, and the key that signs it |
 
 Pro reads the file strictly:
 
@@ -128,11 +129,21 @@ Pro adds two keys under a table:
 
 ### Keys the scan doesn't show
 
-A key name can itself be personal data. The scan hides a key that's shaped like data: an email address, an IP address, a UUID, a hash, a long token, a number of four digits or more, or any character but letters, digits, spaces and `_.:/-`. In a key/value table such a key shows as `(key hidden)`. Inside a stored value it shows as `*`, or as `[]` for a number. Where only part of a key looks like data, that part shows as `*`, as in `um_email_as_username_*`. The starter config gets a comment saying what hidden keys hold, but no rule, since it can't name them without printing them. You can still write a rule for a key you know by its exact name: Pro matches it without printing it.
+A key name can itself be personal data. The scan hides a key that's shaped like data: an email address, an IP address, a UUID, a hash, a long token, a number of four digits or more, or any character but letters, digits, spaces and `_.:/-`. In a key/value table such a key shows as `(key hidden)`, and the starter config gets a comment saying what such keys hold, but no rule, since it can't name them without printing them. Inside a stored value it shows as `*`, or as `[]` for a number, the forms a rule's path uses for such keys. Where only part of a key looks like data, that part shows as `*`, as in `um_email_as_username_*`. You can still write a rule for a key you know by its exact name: Pro matches it without printing it.
 
-The rules work by shape, so a key can name a person and still be shown. A key that reads as a word, or in a key/value table as words with spaces, is shown as stored, and so is an IP address after a dot or one that reads like a version number, as in `rl.203.0.113.5` or `1.2.3.4`. A map keyed by logins, such as `{"jsmith": {"email": …}}`, shows as `jsmith.email`, and a key/value table keyed by full names shows them, so a report can hold a customer's handle or name. Read a report for such keys before you share it.
+Inside a stored value, keys can also hide by their siblings. Where two or more keys at one level each hold a finding at the same field, as in a map keyed by logins, `{"jsmith": {"email": …}, "adoe": {"email": …}}`, the keys read as records about people and show as `(key hidden)`, as in `(key hidden).email`. A key at that level whose own value holds a finding hides too. The scan decides over a column's sampled rows together, so a map with one login per row hides as well. A key that reads as a label counts toward its level but keeps its name: every word of it is a field word, such as `email`, `address` or `billing`, a word for a part of a record, such as `home`, `work`, `sender` or `recipient`, or a number, with at least one word from those lists, as in `billing_address_2` or `reply_to`. Where keys hide, the scan keeps one finding per path and kind of data, the strongest, and its reasons say how many keys it stands for at the outermost level that hides them, so a column can have fewer findings. No rule can name a key hidden this way, unlike `*`: the starter config writes a note in place of the rules, saying how many paths it found and what they hold, and `prodmask mcp` replaces such keys in the rows it returns. Where a finding's path runs through such keys and the value there is a number, the mcp withholds the whole value, since a token can't replace a number. In a key/value table, such as `wp_options`, the mcp follows only the path of the strongest finding for a row's key: a value elsewhere in that row takes a token only where its key's name or its text reads as personal data, so a number there can show. The mcp knows where keys hide from the scan's findings, at most 25 a column, or a key in a key/value table, where it also reads the values it returns under each key. A level that only findings past those 25 would show keeps its keys in the mcp's rows, as does a column a query renames or computes, such as `JSON_EXTRACT(doc, '$') AS x`, or reads through a view.
 
-Pro doesn't print hidden keys either. In customer rows it replaces their names with keyed hashes and gives their values its default for customer data. In published content and settings, their values are kept, with the customer details Pro finds in them replaced.
+The rules work by shape and by siblings, so a key can name a person and still be shown. A key that reads as a word, or in a key/value table as words with spaces, is shown as stored, and so is an IP address after a dot or one that reads like a version number, as in `rl.203.0.113.5` or `1.2.3.4`. Inside a stored value, these keys still show:
+
+- a lone record, `{"jsmith": {"email": …}}`, when no other key at its level holds a finding at the same field in any sampled row;
+- keys whose findings sit at different fields, as in `{"jsmith": {"email": …}, "adoe": {"phone": …}}`;
+- a map of plain values, `{"jsmith": "j@example.com", "adoe": "a@example.com"}`;
+- logins mapped to lists, `{"jsmith": ["j@example.com"], "adoe": ["a@example.com"]}`;
+- a login made only of label words and numbers, such as `admin`, `user2` or `new_user`, which reads as a label.
+
+A key/value table keyed by full names shows them too. So a report can hold a customer's handle or name: read it for such keys before you share it. The other way round, labels can hide by mistake: a pair of labels the lists don't name, such as `left` and `right`, labels in another language, and one unlisted label beside a listed one, such as `store` beside `billing`.
+
+Pro doesn't print keys hidden by their shape either. In customer rows it replaces their names with keyed hashes and gives their values its default for customer data. In published content and settings, their values are kept, with the customer details Pro finds in them replaced. Under keys hidden by their siblings, Pro gives values the same defaults, since the starter config has no rule for them.
 
 ## Classes
 
@@ -313,6 +324,30 @@ A `from` matches its URL with either scheme or none (`//shop.example`), written 
 `rewrite_urls` leaves `posts.guid`, key names, numbers and generated values alone. A cell the rewrite doesn't fit is written without it, and the copy warns, naming the column. So it does for an entry that matched nothing, and for a WordPress or Magento copy with no `rewrite_urls`, which still points at production.
 
 In a WordPress network, every site but the main one is renamed `site<N>`, by its `blog_id`, with or without `rewrite_urls`, since a sub-site's address can be a person's name. An entry that names a site's own URL decides where that site goes, and the rest of its addresses go there too. A rename never skips: it reaches `posts.guid` too, and a cell where one can't be written gets the customer default, with a warning naming the column.
+
+## evidence
+
+```yaml
+evidence:
+  dir: evidence                      # where reports go; made if missing
+  key_env: PRODMASK_EVIDENCE_KEY     # or key_file: path to the OpenSSH private key
+  white_label:                       # Agency licences only
+    name: Example Agency
+    logo: brand/logo.png
+```
+
+Pro only; the scan doesn't write it. It makes `prodmask copy` write an evidence report after each copy: a JSON file and an HTML page, each with a signature made with your key. [docs/evidence.md](evidence.md) says how anyone checks one with `prodmask evidence verify` or `ssh-keygen`.
+
+<!-- EVIDENCE-RELEASE: the sentence below is filled in when the Pro release is named -->
+**Which Pro release reads `evidence:` is not yet named.** Pro releases before the evidence report refuse the section as an unknown key, so don't add it to a `prodmask.yml` that an older Pro still reads.
+
+- **`dir`** is the folder reports are written to. It is made if it is missing.
+- **`key_env`** names a variable that holds the signing key: the text of an OpenSSH private key file, or that text in base64 on one line, which suits CI secret stores that flatten line breaks. **`key_file`** is the path to the file instead. Give one of them. The key is an ed25519 key without a passphrase, and one made for reports only: it signs in the namespace `prodmask-evidence`, never as a login.
+- **`white_label`**, for Agency licences only, puts your agency's `name` (plain text, at most 100 characters) and `logo` in place of prodmask's name and mark in the HTML page's header. The facts still say which prodmask Pro version made the copy, and the JSON records the name and the logo's SHA-256. The logo is a PNG or JPEG of at most 256 KB and 1,024 pixels each way, which Pro writes again as a PNG of at most 512 KB. Under a licence of another plan, or one the build doesn't know, the copy gives one warning and writes the standard report.
+
+`dir`, `key_file` and `logo` are read as `keys.key_file` is: a path is read as it is written, so a relative one counts from the folder you run prodmask in, not from the folder `prodmask.yml` is in. As with `keys`, keep the private key out of the repository, in a folder only you can read; on Windows the file takes its folder's permissions.
+
+`evidence` changes no rule, so changing it needs no new plan.
 
 ## Unique values
 

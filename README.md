@@ -25,7 +25,7 @@ Find out what a plain copy of your production MySQL or MariaDB database would ca
 
 It knows WordPress and WooCommerce, Magento 2 and Laravel, and works on any MySQL or MariaDB schema. Every change is tested against MySQL 8.4 and MariaDB 11.8. For Magento it handles 2.4, Open Source or Adobe Commerce, with or without a table prefix; its tests use a trimmed 2.4 schema with no prefix, and older releases aren't tested.
 
-Reports name tables, columns, keys and JSON paths, with counts and categories. They never contain the sampled values. Key names can hold data too, such as a user's email address inside a meta key. Those are shown as patterns like `um_email_as_username_*`, one line for all the keys that share the pattern. A key that reads as a plain word, such as a login, is shown as it is ([which keys are hidden](docs/config.md#keys-the-scan-doesnt-show)).
+Reports name tables, columns, keys and JSON paths, with counts and categories. They never contain the sampled values. Key names can hold data too, such as a user's email address inside a meta key. Those are shown as patterns like `um_email_as_username_*`, one line for all the keys that share the pattern. A key that reads as a plain word, such as a login, is shown as it is, unless it sits in a stored value beside other keys that read as records about people, as in a map keyed by logins; then it shows as `(key hidden)` ([which keys are hidden](docs/config.md#keys-the-scan-doesnt-show)).
 
 It runs on your machine and connects only to the database you name. It sends nothing anywhere: no telemetry, no update checks.
 
@@ -77,7 +77,7 @@ go build -o prodmask ./cmd/prodmask
 The image `ghcr.io/prodmask/prodmask` holds the same release, for linux/amd64 and linux/arm64. Pin a version, as you would in CI:
 
 ```bash
-docker run --rm ghcr.io/prodmask/prodmask:0.17.0 version
+docker run --rm ghcr.io/prodmask/prodmask:0.18.0 version
 ```
 
 To reach a database on your own machine:
@@ -90,14 +90,14 @@ Pass the password from your shell with `-e PRODMASK_PASSWORD`, so it isn't typed
 
 ```bash
 PRODMASK_PASSWORD='…' docker run --rm --network host -e PRODMASK_PASSWORD \
-  ghcr.io/prodmask/prodmask:0.17.0 scan --dsn 'mysql://prodmask_ro@127.0.0.1:3306/shop'
+  ghcr.io/prodmask/prodmask:0.18.0 scan --dsn 'mysql://prodmask_ro@127.0.0.1:3306/shop'
 ```
 
 The report goes to standard output. For a file, mount a folder at `/work` and, on Linux, run as yourself so the file is yours:
 
 ```bash
 docker run --rm --network host -e PRODMASK_PASSWORD --user "$(id -u):$(id -g)" -v "$PWD:/work" \
-  ghcr.io/prodmask/prodmask:0.17.0 scan --dsn 'mysql://prodmask_ro@127.0.0.1:3306/shop' \
+  ghcr.io/prodmask/prodmask:0.18.0 scan --dsn 'mysql://prodmask_ro@127.0.0.1:3306/shop' \
   --format markdown --out report.md
 ```
 
@@ -158,7 +158,7 @@ With `--fail-on high`, the build fails on a high or critical finding, such as a 
 The action runs the same scan in a workflow. Pin it to a release:
 
 ```yaml
-- uses: ProdMask/ProdMask@v0.17.0
+- uses: ProdMask/ProdMask@v0.18.0
   with:
     dsn: ${{ secrets.STAGING_DSN }}
     password: ${{ secrets.STAGING_DB_PASSWORD }}
@@ -177,7 +177,7 @@ The action runs the same scan in a workflow. Pin it to a release:
 To keep the report when a job in a private repository fails, upload it:
 
 ```yaml
-- uses: ProdMask/ProdMask@v0.17.0
+- uses: ProdMask/ProdMask@v0.18.0
   id: prodmask
   with:
     dsn: ${{ secrets.STAGING_DSN }}
@@ -200,7 +200,7 @@ The image also works as a job image, wherever a job runs its steps through a she
 ```yaml
 prodmask:
   image:
-    name: ghcr.io/prodmask/prodmask:0.17.0
+    name: ghcr.io/prodmask/prodmask:0.18.0
     entrypoint: [""]
   script:
     - prodmask scan --fail-on high
@@ -247,6 +247,16 @@ prodmask scan --dump shop-masked.sql.gz --fail-on high
 A finding is a shape: a masked value can look the same as a real one, and only a sample of rows is judged. A statement the reader couldn't read is listed in the report and fails `--fail-on`. See [docs/dump-check.md](docs/dump-check.md) for what it can't tell you, how to run it after `mysqldump`, gdpr-dump and myanon, and the exit statuses.
 
 The scan judges shapes. To count the real production values a dump still holds, use the leak check on it: `prodmask leak-check compare --dump`, with a hash file made from production (see [Check a staging database for real values](#check-a-staging-database-for-real-values)).
+
+## Check an evidence report
+
+prodmask Pro can sign a report of each copy it makes. `prodmask evidence verify` checks one, with no database, licence or network:
+
+```bash
+prodmask evidence verify --key customer.pub prodmask-evidence-20261201-100000-abcdefghij23.json
+```
+
+It checks that the report was signed with the key you give, that the file hasn't changed since, and with `--dump FILE` that a dump is the one the report names. A pass shows who holds the key that signed the file, not that prodmask computed the report. `ssh-keygen -Y verify` checks the same signature. See [docs/evidence.md](docs/evidence.md).
 
 ## What it does to your database
 
