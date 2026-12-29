@@ -212,6 +212,12 @@ func TestLeakStatus(t *testing.T) {
 			[]string{"so the gate fails"}},
 		{"not sampled on production, gate", result(0, model.LeakRead, read, model.LeakLeftOut{Location: "t", NotRead: true}), model.SeverityHigh, ExitError,
 			[]string{"so the gate fails"}},
+		{"a login limited on production, gate", result(0, model.LeakRead, read, model.LeakLeftOut{Location: "the rest of the database", NotRead: true}), model.SeverityHigh, ExitError,
+			[]string{"so the gate fails: see the report. For a hash file made by a login limited on purpose, add --fail-except \"the rest of the database\".\n"}},
+		{"a limited login, and more not sampled, gate", result(0, model.LeakRead, read, model.LeakLeftOut{Location: "the rest of the database", NotRead: true}, model.LeakLeftOut{Location: "t", NotRead: true}), model.SeverityHigh, ExitError,
+			[]string{"prodmask: 2 columns at or above --fail-on high couldn't be checked in full, so the gate fails: see the report.\n"}},
+		{"a limited login, accepted, and more not sampled, gate", result(0, model.LeakRead, read, model.LeakLeftOut{Location: "the rest of the database", NotRead: true, Excepted: true}, model.LeakLeftOut{Location: "t", NotRead: true}), model.SeverityHigh, ExitError,
+			[]string{"prodmask: 1 columns at or above --fail-on high couldn't be checked in full, so the gate fails: see the report.\n"}},
 		{"not sampled on production, no gate", result(0, model.LeakRead, read, model.LeakLeftOut{Location: "t", NotRead: true}), model.SeverityNone, ExitOK,
 			[]string{"see the report. 1 of 2 columns weren't read in whole."}},
 	}
@@ -221,7 +227,7 @@ func TestLeakStatus(t *testing.T) {
 		if c.threshold != model.SeverityNone {
 			failOn = c.threshold.String()
 		}
-		if got := leakStatus(&b, c.res, c.threshold, failOn); got != c.code {
+		if got := leakStatus(&b, c.res, c.threshold, failOn, false); got != c.code {
 			t.Errorf("%s: status %d, want %d\n%s", c.name, got, c.code, b.String())
 		}
 		for _, l := range c.lines {

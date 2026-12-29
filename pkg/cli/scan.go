@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -49,6 +51,11 @@ func runScan(ctx context.Context, env *Env, args []string) int {
 	database := fs.String("database", "", "with --dump: the database to scan, when the file holds several")
 	timeout := fs.Duration("timeout", 10*time.Second, "server-side time limit for each statement")
 	failOn := fs.String("fail-on", "none", "exit with status 3 if anything at or above this severity is found:\nnone, low, medium, high or critical")
+	var failExcept listFlag
+	fs.Var(&failExcept, "fail-except", "let --fail-on pass although part of the data is left out. Can be given twice:\n"+
+		"\"the rest of the database\", for a login that may read only some tables on purpose;\n"+
+		"\"the rest of the dump\", with --dump, for a file cut on purpose, such as one piece of a split dump;\n"+
+		"\"other Magento shops\", when the shops that aren't checked are only old copies")
 	verbose := fs.Bool("verbose", false, "also show low-confidence matches and inferred relationships, and the evidence,\nkinds of data and side-effect sentences the report otherwise shortens")
 	noColor := fs.Bool("no-color", false, "plain text report without colours (also: $NO_COLOR); the report fits\nthe terminal's width, at most 100 columns, or $COLUMNS when set")
 	usage := `Usage: prodmask scan [flags]
@@ -58,7 +65,10 @@ hundred rows per table, and a time limit on every statement. Reports list
 names, counts and categories, never the sampled values.
 
 Exit status: 0 done, 1 error, 2 bad usage, 3 found something at or above
---fail-on.
+--fail-on. With --fail-on it is also 1 when it couldn't look: no table to
+read, a failed or skipped read that could hide a finding at or above it, a
+login that isn't allowed to read the whole database, or a second Magento shop
+beside the one it checks. --fail-except accepts the last two.
 
 With --dump FILE it scans a SQL dump file in place of a database, to check
 what a masker left behind. It reads the file twice, without a server: the
@@ -67,8 +77,9 @@ each table, the ones a scan of a database reads. It judges the names and values
 that are in the file. It doesn't check side effects (those read live settings
 and queues through a server), the bodies of triggers, routines, events and
 views, or IDENTIFIED BY passwords. A statement it can't read is listed in the
-report and fails --fail-on with status 1, after the report. --dsn, --project,
---timeout, --meta-sample-rows and --config-out don't go with --dump.
+report and fails --fail-on with status 1, after the report. So does a dump that
+looks cut short, unless --fail-except "the rest of the dump" is given. --dsn,
+--project, --timeout, --meta-sample-rows and --config-out don't go with --dump.
 `
 	if ok, code := parseQuiet(env, "scan", fs, usage, args); !ok {
 		return code
@@ -93,6 +104,15 @@ report and fails --fail-on with status 1, after the report. --dsn, --project,
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 	if given["database"] && !given["dump"] {
 		return usageErr("--database goes with --dump")
+	}
+	rest, with := model.RestOfDatabase, "without"
+	if given["dump"] {
+		rest, with = model.RestOfDump, "with"
+	}
+	for _, v := range failExcept {
+		if !strings.EqualFold(v, rest) && !strings.EqualFold(v, model.OtherShops) {
+			return usageErr("the value of --fail-except isn't valid: %s --dump it takes %q and %q", with, rest, model.OtherShops)
+		}
 	}
 	if given["dump"] {
 		for _, f := range []string{"dsn", "project", "timeout", "meta-sample-rows", "config-out"} {
@@ -128,7 +148,7 @@ report and fails --fail-on with status 1, after the report. --dsn, --project,
 	if given["dump"] {
 		return runScanDump(ctx, env, dumpScan{
 			path: *dump, database: *database, format: *format, out: *out, verbose: *verbose, noColor: *noColor,
-			threshold: threshold, failOn: *failOn,
+			threshold: threshold, failOn: *failOn, except: failExcept,
 			opts: scan.Options{SampleRows: *sampleRows, Samples: !*noSamples, Preset: *presetName, Version: env.App.Version},
 		})
 	}
@@ -200,7 +220,7 @@ report and fails --fail-on with status 1, after the report. --dsn, --project,
 
 	opts := scan.Options{
 		SampleRows: *sampleRows, MetaSampleRows: *metaRows, Samples: !*noSamples,
-		Preset: *presetName, Version: env.App.Version,
+		Preset: *presetName, Version: env.App.Version, SchemaRetry: schemaRetry(stderr, *timeout),
 	}
 	if interactive {
 		opts.Progress = func(done, total int, table string) {
@@ -212,7 +232,7 @@ report and fails --fail-on with status 1, after the report. --dsn, --project,
 		if interactive {
 			fmt.Fprintln(stderr)
 		}
-		fmt.Fprintf(stderr, "prodmask: %s\n", showErr(err))
+		fmt.Fprintf(stderr, "prodmask: %s\n", showErr(schemaError(err, *timeout)))
 		return ExitError
 	}
 	// The reports name the build's edition; the starter config keeps the
@@ -251,11 +271,140 @@ report and fails --fail-on with status 1, after the report. --dsn, --project,
 		fmt.Fprintln(stderr, "Report written.")
 	}
 
-	if threshold != model.SeverityNone && res.Summary.Highest >= threshold {
+	return scanStatus(stderr, res, threshold, *failOn, failExcept)
+}
+
+// scanStatus prints the last word on stderr, so a CI log carries it even when
+// the report goes to a file, and works out the exit status of a scan of a
+// database or a dump. A gate fails closed whenever the scan couldn't look. A CI
+// log can be public, so its lines hold counts and reasons, and never a name.
+// except is what --fail-except accepts: what a cut dump or a login's rights leave
+// out, and Magento shops beside the one that's checked.
+func scanStatus(stderr io.Writer, res *model.Result, threshold model.Severity, failOn string, except []string) int {
+	accepts := func(what string) bool {
+		return slices.ContainsFunc(except, func(v string) bool { return strings.EqualFold(v, what) })
+	}
+	if threshold == model.SeverityNone {
+		return ExitOK
+	}
+	if res.Summary.Highest >= threshold {
 		fmt.Fprintf(stderr, "prodmask: found %s-severity items (--fail-on %s)\n", res.Summary.Highest, threshold)
 		return ExitFindings
 	}
-	return ExitOK
+	tables, views := false, false
+	for _, t := range res.Tables {
+		tables = tables || t.Kind == "table" || t.Kind == "key/value"
+		views = views || t.Kind == "view"
+	}
+	if !tables {
+		said := "no tables were listed, so the --fail-on %s gate fails: the database is empty, or the login can't see its tables."
+		switch {
+		case res.Dump != nil && views:
+			said = "the dump holds only views of this database, and a scan doesn't read views, so the --fail-on %s gate fails."
+		case res.Dump != nil:
+			said = "the dump holds no tables of this database, so the --fail-on %s gate fails."
+		case views:
+			said = "only views were listed, and a scan doesn't read views, so the --fail-on %s gate fails."
+		}
+		fmt.Fprintf(stderr, "prodmask: "+said+"\n", failOn)
+		return ExitError
+	}
+	if res.Dump != nil {
+		if n := unreadCounted(res.Dump, res.Database); n > 0 {
+			what := report.Count(int64(n)) + " statements of the dump weren't"
+			if n == 1 {
+				what = "1 statement of the dump wasn't"
+			}
+			fmt.Fprintf(stderr, "prodmask: %s read, so the check at --fail-on %s is incomplete and the gate fails: see the report.\n", what, failOn)
+			return ExitError
+		}
+	}
+	if line := unfinishedLine(res.Unfinished, threshold, failOn); line != "" {
+		fmt.Fprintln(stderr, line)
+		return ExitError
+	}
+	if why, denied := model.PartOfDatabase(res.Unfinished); why != "" {
+		lead := "prodmask: " + why + ", so the check at --fail-on " + failOn
+		if !accepts(model.RestOfDatabase) {
+			cure := "For a login limited on purpose, add --fail-except %q."
+			if !denied {
+				cure = "Run it again. If that doesn't help, --fail-except %q accepts it."
+			}
+			fmt.Fprintf(stderr, "%s can be incomplete and the gate fails: see the report. "+cure+"\n", lead, model.RestOfDatabase)
+			return ExitError
+		}
+		fmt.Fprintf(stderr, "%s covers only what it may read: see the report.\n", lead)
+	}
+	if slices.ContainsFunc(res.Unfinished, func(u model.Unfinished) bool { return u.What == model.OtherShops }) {
+		lead := "prodmask: this database holds more than one Magento shop, and only one got the checks made for Magento, so the check at --fail-on " + failOn
+		if !accepts(model.OtherShops) {
+			fmt.Fprintf(stderr, "%s is incomplete and the gate fails: see the report. If the others are only old copies, add --fail-except %q.\n", lead, model.OtherShops)
+			return ExitError
+		}
+		fmt.Fprintf(stderr, "%s covers only that one in full: see the report.\n", lead)
+	}
+	return cutShortStatus(stderr, res.Dump, failOn, accepts(model.RestOfDump))
+}
+
+// cutShortStatus is the last check of scan's gate and of compare's: a dump that
+// looks cut short isn't the whole one that was meant, so it fails, unless
+// --fail-except accepts the cut.
+func cutShortStatus(stderr io.Writer, d *model.DumpInfo, failOn string, cutOK bool) int {
+	if d == nil || !d.CutShort {
+		return ExitOK
+	}
+	if cutOK {
+		fmt.Fprintf(stderr, "prodmask: the dump looks cut short, so the check at --fail-on %s covers only what the file holds: see the report.\n", failOn)
+		return ExitOK
+	}
+	fmt.Fprintf(stderr, "prodmask: the dump looks cut short, so the check at --fail-on %s is incomplete and the gate fails: see the report. For a file cut on purpose, such as one piece of a split dump, add --fail-except %q.\n", failOn, model.RestOfDump)
+	return ExitError
+}
+
+// unfinishedLine says how many tables and platform reads that could hide a
+// finding at or above the threshold weren't finished, and why. It is empty
+// when there are none.
+func unfinishedLine(all []model.Unfinished, threshold model.Severity, failOn string) string {
+	n, kinds, reasons := 0, map[string]int{}, map[string]int{}
+	for _, u := range all {
+		if u.CouldHide >= threshold && u.What != model.RestOfDatabase && u.What != model.OtherShops {
+			n++
+			kinds[u.What]++
+			reasons[u.Why]++
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	var what, why []string
+	for _, k := range []string{model.UnfinishedTable, model.UnfinishedRead} {
+		switch kinds[k] {
+		case 0:
+		case 1:
+			what = append(what, "1 "+k)
+		default:
+			what = append(what, report.Count(int64(kinds[k]))+" "+k+"s")
+		}
+	}
+	// The most common reason first.
+	for _, r := range slices.SortedFunc(maps.Keys(reasons), func(a, b string) int {
+		return cmp.Or(reasons[b]-reasons[a], strings.Compare(a, b))
+	}) {
+		why = append(why, report.Count(int64(reasons[r]))+" "+r)
+	}
+	them := "them"
+	if n == 1 {
+		them = "it"
+	}
+	line := fmt.Sprintf("prodmask: %s couldn't be finished (%s), so the --fail-on %s gate fails. The report's warnings name %s.",
+		strings.Join(what, " and "), strings.Join(why, ", "), failOn, them)
+	if reasons["timed out"] > 0 {
+		line += " If reads time out, try a longer --timeout."
+	}
+	if reasons[model.NoIndex] > 0 {
+		line += " Where an index is missing, the warning says on which column."
+	}
+	return line
 }
 
 // readProject reads the database settings of the app in dir, for --project,

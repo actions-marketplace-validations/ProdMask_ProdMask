@@ -320,6 +320,7 @@ type kvRead struct {
 	rows      int // rows read besides the window
 	warnings  []string
 	failed    []string // the warnings about statements that failed or timed out
+	stopped   string   // why the first of them did, or that the preset's keys need an index
 	// The key-shape guard's verdict on a table found without a preset:
 	// keyed by data, so judged as a plain table; and how many of its keys
 	// look like people's names.
@@ -330,6 +331,8 @@ type kvRead struct {
 	// stands in for pks, since a dump's rows are told apart by their position
 	// in the file, not by key.
 	heldRows []bool
+	// allPaths asks for a finding on every flagged path (keyLimits).
+	allPaths bool
 }
 
 // guard applies the key-shape guard to the keys read so far, when the
@@ -398,10 +401,14 @@ func newKVRead() *kvRead {
 
 func (kv *kvRead) warn(s string) { kv.warnings = append(kv.warnings, s) }
 
-// fail warns about a statement that failed or timed out.
-func (kv *kvRead) fail(s string) {
+// fail warns about a statement that failed or timed out. What the scan reads
+// in its place can miss keys that it would have read.
+func (kv *kvRead) fail(s string, err error) {
 	kv.warn(s)
 	kv.failed = append(kv.failed, s)
+	if kv.stopped == "" {
+		kv.stopped = dbconn.ErrorText(err)
+	}
 }
 
 func (kv *kvRead) addKey(k string) {
@@ -491,7 +498,7 @@ func readKV(ctx context.Context, sess *dbconn.Session, sm *sample.Sampler, t *mo
 		// far stay; the keys are listed for the rest.
 		kv.big = true
 		if err != nil {
-			kv.fail(fmt.Sprintf("could not read %s whole (%s)", t.Name, dbconn.ErrorText(err)))
+			kv.fail(fmt.Sprintf("could not read %s whole (%s)", t.Name, dbconn.ErrorText(err)), err)
 			if dbconn.IsTimeout(err) {
 				kv.why = "reading it whole timed out"
 			}
@@ -507,7 +514,7 @@ func readKV(ctx context.Context, sess *dbconn.Session, sm *sample.Sampler, t *mo
 		}
 		keys, more, err := sm.Keys(ctx, t, keyCol, maxListedKeys)
 		if err != nil {
-			kv.fail(fmt.Sprintf("could not list the keys of %s (%s); sampled its rows instead", t.Name, dbconn.ErrorText(err)))
+			kv.fail(fmt.Sprintf("could not list the keys of %s (%s); sampled its rows instead", t.Name, dbconn.ErrorText(err)), err)
 			kv.mode = modeSample
 			kv.why = "listing them failed"
 			return kv
@@ -614,7 +621,7 @@ func (kv *kvRead) settle(t *model.Table, keys []string, got sample.Batch, err er
 		ran++
 	}
 	if err != nil {
-		kv.fail(fmt.Sprintf("stopped reading the keys of %s (%s); the rest are judged by name", t.Name, dbconn.ErrorText(err)))
+		kv.fail(fmt.Sprintf("stopped reading the keys of %s (%s); the rest are judged by name", t.Name, dbconn.ErrorText(err)), err)
 		return ran
 	}
 	for _, s := range kv.subjects {
@@ -648,12 +655,15 @@ func (kv *kvRead) probe(ctx context.Context, sm *sample.Sampler, t *model.Table,
 		}
 		got, err = sm.ProbeScan(ctx, t, keyCol, valueCol, lookups, valueLen, kv.limit(b))
 	default:
-		kv.warn(fmt.Sprintf("the keys presets know were not probed in %s: %s", t.Name, why))
+		kv.warn(fmt.Sprintf("the keys presets know were not probed in %s.%s: %s", t.Name, keyCol.Name, why))
+		if kv.limit(b) > 0 && kv.stopped == "" { // with bytes left, only a missing index stops it
+			kv.stopped = model.NoIndex
+		}
 		return
 	}
 	kv.spend(got.Bytes, b)
 	if err != nil {
-		kv.fail(fmt.Sprintf("stopped probing the keys of %s (%s)", t.Name, dbconn.ErrorText(err)))
+		kv.fail(fmt.Sprintf("stopped probing the keys of %s (%s)", t.Name, dbconn.ErrorText(err)), err)
 	}
 	before := maps.Clone(kv.read) // without primary keys, rows of these keys can't be told apart
 	for i, l := range lookups {
@@ -861,7 +871,7 @@ func analyzeKV(t *model.Table, s *sample.Sample, meta *preset.MetaTable, kv *kvR
 		ds := detect.Subject{
 			Table: t.Name, Column: meta.Value, MetaKey: sub.shown, Name: sub.label, Context: words,
 			Hint: sub.hint, Sampled: sampled, Skipped: !sampled && sub.skipped,
-			Keys: keys, KeysPartial: partial, Setting: setting, Labels: meta.Labels,
+			Keys: keys, KeysPartial: partial, Setting: setting, Labels: meta.Labels, AllPaths: kv.allPaths,
 		}
 		var prof *detect.Profile
 		if sampled {

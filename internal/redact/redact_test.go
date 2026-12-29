@@ -154,6 +154,38 @@ func TestRenamed(t *testing.T) {
 	}
 }
 
+// A table's number key is judged by its name, and so is the key renamed.
+func TestNumberKey(t *testing.T) {
+	subscribers := table("subscribers", "msisdn bigint", "visits int")
+	subscribers.PrimaryKey = []string{"msisdn"}
+	h := newHarness(false, nil, subscribers)
+	for stmt, col := range map[string]string{
+		"SELECT s.msisdn FROM subscribers s":      "s.msisdn BIGINT",
+		"SELECT s.msisdn AS m FROM subscribers s": "s.m BIGINT",
+	} {
+		if got := h.run(stmt, []string{col}, []Value{text("306900000001")}).Rows[0][0]; kindOf(got) != "phone" {
+			t.Errorf("%s: %v", stmt, got)
+		}
+	}
+}
+
+// A count under a phone's or an ID's name shows, and a column of that name
+// stays replaced, whatever reads it.
+func TestCounts(t *testing.T) {
+	h := newHarness(false, nil, table("orders", "id int", "channel varchar"), table("calls", "id int", "phone int", "ssn bigint"))
+	for _, c := range []struct{ stmt, col, value, want string }{
+		{"SELECT COUNT(*) AS phone FROM orders o WHERE o.channel = 'phone'", "phone BIGINT", "42", ""},
+		{"SELECT COUNT(o.id) AS ssn FROM orders o", "ssn BIGINT", "42", ""},
+		{"SELECT c.phone FROM calls c", "c.phone INT", "2105550123", "phone"},
+		{"SELECT x.phone FROM (SELECT c.phone FROM calls c) x", "x.phone INT", "2105550123", "phone"},
+		{"SELECT MAX(c.ssn) AS ssn FROM calls c", "ssn BIGINT", "123456789", "national_id"},
+	} {
+		if got := h.run(c.stmt, []string{c.col}, []Value{text(c.value)}).Rows[0][0]; kindOf(got) != c.want || c.want == "" && got != c.value {
+			t.Errorf("%s: %v", c.stmt, got)
+		}
+	}
+}
+
 func TestAttribution(t *testing.T) {
 	orders := table("orders", "id int", "customer_id int", "status varchar")
 	h := newHarness(false, nil, customers(), orders)
@@ -207,6 +239,60 @@ func TestKeyValue(t *testing.T) {
 	}
 }
 
+// TestSecretSettings: a module's password or key doesn't show, by its
+// setting's name alone, nor does any part of a setting named for its secrets.
+func TestSecretSettings(t *testing.T) {
+	h := newHarness(false, nil, table("wp_options", "option_id int", "option_name varchar", "option_value longtext"),
+		table("core_config_data", "config_id int", "path varchar", "value text"))
+	const (
+		options = "SELECT o.option_name, o.option_value FROM wp_options o"
+		config  = "SELECT c.path, c.value FROM core_config_data c"
+	)
+	for _, c := range []struct{ stmt, name, value, kind string }{
+		{options, "acme_soap_pass", "kQ7rT2vX", "secret"},
+		{options, "acs_pass", "kQ7rT2vX", "secret"},
+		{options, "acme_passwort", "kQ7rT2vX", "secret"},
+		{options, "acme_encryption_key", "kQ7rT2vX", "secret"},
+		{options, "acme_color", "kQ7rT2vX", ""},
+		{options, "acme_credentials", `{"login":"ada@mail.fixture.gr","pin":"4815","mode":"live"}`, "secret"},
+		{config, "sms/general/pass", "kQ7rT2vX", "secret"},
+	} {
+		cols := []string{"o.option_name VARCHAR", "o.option_value LONGTEXT"}
+		if c.stmt == config {
+			cols = []string{"c.path VARCHAR", "c.value TEXT"}
+		}
+		out := h.run(c.stmt, cols, []Value{text(c.name), text(c.value)})
+		if got := out.Rows[0][1]; kindOf(got) != c.kind || (c.kind == "" && got != c.value) {
+			t.Errorf("%s: shown as %v, want a value of kind %q", c.name, got, c.kind)
+		}
+	}
+	// In an array, the setting's name says whose a bare pass is.
+	out := h.run(options, []string{"o.option_name VARCHAR", "o.option_value LONGTEXT"},
+		[]Value{text("acme_sms_settings"), text(`{"mode":"live","pass":"kQ7rT2vX"}`)})
+	s, _ := out.Rows[0][1].(string)
+	holds(t, "a setting's array", s, []string{"kQ7rT2vX"}, []string{`"mode":"live"`})
+}
+
+// TestKeyValueManyKinds: a setting whose value holds data of several kinds
+// keeps none of it, though the finding on one of its paths is the strongest.
+func TestKeyValueManyKinds(t *testing.T) {
+	h := newHarness(false, nil, table("wp_usermeta", "umeta_id int", "user_id int", "meta_key varchar", "meta_value longtext"))
+	for _, c := range []struct {
+		value      string
+		gone, kept []string
+	}{
+		{`{"members":{"admin":{"name":"Ada Lovelace"},"jsmith":{"city":"Athens"},"user_10234":{"city":"Patras"}}}`,
+			[]string{"Ada Lovelace", "jsmith", "Athens", "user_10234", "Patras"}, []string{`{"members":{"admin":{"name":`}},
+		{`{"customer":{"name":"Ada Lovelace"},"card":{"card_verification_code":"123"},"theme":"dark"}`,
+			[]string{"Ada Lovelace", `"123"`}, []string{`"theme":"dark"`}},
+	} {
+		out := h.run("SELECT m.meta_key, m.meta_value FROM wp_usermeta m", []string{"m.meta_key VARCHAR", "m.meta_value LONGTEXT"},
+			[]Value{text("custom_block"), text(c.value)})
+		s, _ := out.Rows[0][1].(string)
+		holds(t, "a setting", s, c.gone, c.kept)
+	}
+}
+
 func TestStructured(t *testing.T) {
 	h := newHarness(false, []model.Finding{
 		{Table: "orders", Column: "attrs", Path: "billing.email", Category: model.CatEmail, Severity: model.SeverityHigh,
@@ -234,8 +320,8 @@ func TestStructured(t *testing.T) {
 	if strings.Contains(v(3), secret) || !strings.Contains(v(3), "[secret ") {
 		t.Errorf("a secret in a leaf: %s", v(3))
 	}
-	if v(4) != Withheld {
-		t.Errorf("a flagged number the editor can't write a token into: %s", v(4))
+	if strings.Contains(v(4), "12.5") || !strings.HasPrefix(v(4), `{"total":[card_meta `) {
+		t.Errorf("a flagged number: %s", v(4))
 	}
 }
 
@@ -248,6 +334,8 @@ func TestSpans(t *testing.T) {
 	}{
 		{"hash *2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19 end", "2470C0C0", "[password_hash "},
 		{"write to zed@fixture-mail.gr", "zed@", "[email "},
+		{"write to sean.o'zed@fixture-mail.gr", "sean", "write to [email "},
+		{"write to sean.o&#039;zed@fixture-mail.gr", "sean", "write to [email "},
 		{"write to ada@example.com", "", "ada@example.com"},
 		{"card " + card + " here", card, "[card "},
 		{"card 4242424242424242 here", "", "4242424242424242"},
@@ -309,10 +397,10 @@ func TestTokens(t *testing.T) {
 }
 
 func TestWithheld(t *testing.T) {
-	h := newHarness(false, []model.Finding{{Table: "logs", Column: "line", Path: "total", Category: model.CatCardMeta,
-		Severity: model.SeverityLow, Confidence: model.ConfidenceMedium, Matched: 5}}, table("logs", "id int", "line varchar"))
+	h := newHarness(false, nil, table("logs", "id int", "line varchar"))
+	deep := strings.Repeat("[", 600) + strings.Repeat("]", 600)
 	out := h.run("SELECT l.line FROM logs l", []string{"l.line VARCHAR"},
-		[]Value{{Withheld: 2 << 20}}, []Value{{Bytes: []byte{0xff, 0xfe, 'a'}}}, []Value{text(`{"total":12.5}`)}, []Value{{Null: true}})
+		[]Value{{Withheld: 2 << 20}}, []Value{{Bytes: []byte{0xff, 0xfe, 'a'}}}, []Value{text(deep)}, []Value{{Null: true}})
 	for i := range 3 {
 		if out.Rows[i][0] != Withheld {
 			t.Errorf("row %d: %v", i, out.Rows[i][0])
@@ -424,8 +512,8 @@ func TestReviewCases(t *testing.T) {
 	}
 	out := h.run("SELECT o.attrs FROM orders o", []string{"o.attrs LONGTEXT"},
 		[]Value{text(`{"phone":4915123456789}`)}, []Value{text(`{"first_name":["Ada","Bo"],"total":"12.50"}`)})
-	if out.Rows[0][0] != Withheld {
-		t.Errorf("a number under phone: %v", out.Rows[0][0])
+	if s, _ := out.Rows[0][0].(string); strings.Contains(s, "4915123456789") || !strings.HasPrefix(s, `{"phone":[phone `) {
+		t.Errorf("a number under phone: %s", s)
 	}
 	if s, _ := out.Rows[1][0].(string); strings.Contains(s, "Ada") || strings.Contains(s, "Bo\"") || !strings.Contains(s, "12.50") {
 		t.Errorf("array elements under first_name: %s", s)
@@ -517,8 +605,8 @@ func TestMetadataBackstop(t *testing.T) {
 // mcp returns shows them as tokens, unique in their map, and their leaves are
 // replaced through the shown paths. Labels, the keys a label holds, and PHP
 // integer keys keep their names, keys elsewhere show as stored, a number at a
-// path a finding stands for withholds the whole value, and a Pro copy's reply
-// changes nothing.
+// path a finding stands for shows as a token, and a Pro copy's reply changes
+// nothing.
 func TestRedactHiddenPaths(t *testing.T) {
 	at := func(table, key, path string, c model.Category, sev model.Severity) model.Finding {
 		column := "doc"
@@ -629,36 +717,34 @@ func TestRedactHiddenPaths(t *testing.T) {
 		check(t, doc(h, v), append([]string{"iphone", "laptop"}, pairWords...), []string{`"billing":{"acme":{"email":"[email `})
 	})
 
-	// A token can't go into a number, so a number at a path a finding stands
-	// for withholds the whole value, as at a flagged raw path. Through a
-	// hidden key the mcp can't tell a key the scan sampled from one it
-	// didn't, so that holds for every key at the level. A key/value row is
-	// read at the path of its key's strongest finding only, where the
-	// option's number sits.
+	// A number at a path a finding stands for is a token, as at a flagged raw
+	// path. Through a hidden key the mcp can't tell a key the scan sampled
+	// from one it didn't, so that holds for every key at the level.
 	field := func(name, login string) string { return `{"` + name + `":"` + login + `@fixture-mail.gr"}` }
+	bare := regexp.MustCompile(`:\[[a-z]+ [0-9a-f]{12}\][,}]`)
 	for _, c := range []struct {
-		name  string
-		found []model.Finding
-		v     string
+		name, number string
+		found        []model.Finding
+		v            string
 	}{
-		{"a number at a sampled key", []model.Finding{at("docs", "", "(key hidden).contact", model.CatEmail, model.SeverityMedium)},
+		{"a number at a sampled key", "302105550143", []model.Finding{at("docs", "", "(key hidden).contact", model.CatEmail, model.SeverityMedium)},
 			`{"jsmith":{"contact":302105550143},"adoe":` + field("contact", "adoe") + `}`},
-		{"a number beside the scalars", []model.Finding{
+		{"a number beside the scalars", `"version":2`, []model.Finding{
 			at("docs", "", "(key hidden)", model.CatEmail, model.SeverityMedium),
 			at("docs", "", "(key hidden).email", model.CatEmail, model.SeverityHigh),
 		}, `{"jsmith":"jsmith@fixture-mail.gr","adoe":` + email("adoe") + `,"bob":` + email("bob") + `,"version":2}`},
-		{"a number under a sibling", []model.Finding{at("docs", "", "(key hidden).ref", model.CatEmail, model.SeverityHigh)},
+		{"a number under a sibling", `"ref":5`, []model.Finding{at("docs", "", "(key hidden).ref", model.CatEmail, model.SeverityHigh)},
 			`{"jsmith":` + field("ref", "jsmith") + `,"adoe":` + field("ref", "adoe") + `,"counter":{"ref":5}}`},
-		{"a number where a phone can be", []model.Finding{
+		{"a number where a phone can be", "302105550143", []model.Finding{
 			at("docs", "", "(key hidden)", model.CatPhone, model.SeverityMedium),
 			at("docs", "", "(key hidden).phone", model.CatPhone, model.SeverityHigh),
 		}, `{"jsmith":302105550143,"adoe":{"phone":"+30 210 555 0143"},"bob":{"phone":"+30 210 555 0144"}}`},
-		{"a number at a raw path", []model.Finding{at("docs", "", "jsmith.contact", model.CatEmail, model.SeverityMedium)},
+		{"a number at a raw path", "302105550143", []model.Finding{at("docs", "", "jsmith.contact", model.CatEmail, model.SeverityMedium)},
 			`{"jsmith":{"contact":302105550143}}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if s := doc(newHarness(false, c.found, docs()), c.v); s != Withheld {
-				t.Errorf("the number shows in %s", s)
+			if s := doc(newHarness(false, c.found, docs()), c.v); strings.Contains(s, c.number) || !bare.MatchString(s) {
+				t.Errorf("the number %s shows in %s", c.number, s)
 			}
 		})
 	}
@@ -669,8 +755,61 @@ func TestRedactHiddenPaths(t *testing.T) {
 			at("app_meta", "contacts", "(key hidden).email", model.CatEmail, model.SeverityHigh),
 		}, meta())
 		v := `{"jsmith":302105550143,"cara":"cara@fixture-mail.gr","adoe":` + email("adoe") + `,"bob":` + email("bob") + `}`
-		if s := option(h, "contacts", v); s != Withheld {
+		if s := option(h, "contacts", v); strings.Contains(s, "302105550143") || !bare.MatchString(s) {
 			t.Errorf("the number shows in %s", s)
 		}
 	})
+}
+
+// TestUnreadTable: when the statement reads a table the schema doesn't
+// hold, or holds without columns, every column not tied to a known table is
+// withheld, and what isn't a table of the schema's leaves the result as it
+// was.
+func TestUnreadTable(t *testing.T) {
+	summary := table("customer_summary", "id int", "status varchar")
+	summary.Type = "VIEW"
+	bare := table("partners")
+	bare.Type = "VIEW"
+	tables := []*model.Table{customers(), summary, bare, table("a", "id int"), table("imports")}
+	h := newHarness(false, nil, tables...)
+	one := func(sql, name, typ, value, want string) form { return form{sql, []cell{{name, typ, value, want}}} }
+	for _, f := range []form{
+		// A table the schema doesn't hold, and one it holds without columns.
+		one("SELECT n.first_name AS a FROM newcomers n", "n.a", "VARCHAR", "Ada", unreadNote),
+		one("SELECT UPPER(first_name) AS a FROM newcomers", "a", "VARCHAR", "ADA", unreadNote),
+		one("SELECT i.first_name AS a FROM imports i", "i.a", "VARCHAR", "Ada", unreadNote),
+		one("SELECT UPPER(first_name) AS a FROM Imports", "a", "VARCHAR", "ADA", unreadNote),
+		one("SELECT COUNT(*) AS n FROM newcomers", "n", "BIGINT", "31", unreadNote),
+		one("SELECT UPPER(x.f) AS a FROM customers c JOIN (SELECT first_name AS f FROM newcomers) x ON 1=1", "a", "VARCHAR", "ADA", unreadNote),
+		// A column of a known table is judged as it was beside one.
+		{"SELECT c.status, c.first_name, s.status, p.topic, n.colour FROM customers c, customer_summary s, partners p, newcomers n",
+			[]cell{{"c.status", "VARCHAR", "active", ""}, {"c.first_name", "VARCHAR", "Ada", "person_name"},
+				{"s.status", "VARCHAR", "active", ""}, {"p.topic", "VARCHAR", "blue", unreadNote}, {"n.colour", "VARCHAR", "blue", unreadNote}}},
+		// A CTE that reads the table without columns it's named like.
+		one("WITH imports AS (SELECT first_name AS a FROM imports) SELECT imports.a FROM imports", "imports.a", "VARCHAR", "Ada", unreadNote),
+
+		// What the schema doesn't list, or needs no columns.
+		one("SELECT s.status AS a FROM customer_summary s", "s.a", "VARCHAR", "active", ""),
+		one("SELECT p.topic FROM partners p", "p.topic", "VARCHAR", "blue", ""),
+		one("WITH w AS (SELECT status AS a FROM customers) SELECT w.a FROM w", "w.a", "VARCHAR", "active", ""),
+		one("WITH W AS (SELECT 'blue' AS a) SELECT MAX(a) AS b FROM w", "b", "VARCHAR", "blue", ""),
+		one("SELECT x.a FROM (SELECT status AS a FROM customers) x", "x.a", "VARCHAR", "active", ""),
+		{"SELECT t.TABLE_ROWS, c.status FROM customers c JOIN information_schema.TABLES t ON t.TABLE_NAME = c.status",
+			[]cell{{"t.TABLE_ROWS", "UNSIGNED BIGINT", "31", ""}, {"c.status", "VARCHAR", "active", ""}}},
+		one("SELECT seq_1_to_3.seq FROM seq_1_to_3", "seq_1_to_3.seq", "UNSIGNED BIGINT", "2", ""),
+		one("SELECT s.seq AS a FROM SEQ_1_to_30_STEP_5 s", "s.a", "UNSIGNED BIGINT", "6", ""),
+		one("SELECT 1 FROM DUAL", "1", "BIGINT", "1", ""),
+		one("SELECT (SELECT COUNT(*) FROM a) AS x FROM DUAL", "x", "BIGINT", "31", ""),
+		one("SELECT NTH_VALUE(x, 2) FROM FIRST OVER (ORDER BY x) AS n FROM (SELECT status AS x FROM customers) c", "n", "VARCHAR", "active", ""),
+		one("SHOW COLUMNS FROM newcomers", "Field", "VARCHAR", "first_name", ""),
+		one("EXPLAIN SELECT n.first_name FROM newcomers n", "select_type", "VARCHAR", "SIMPLE", ""),
+		one("DESC SELECT n.first_name FROM newcomers n", "select_type", "VARCHAR", "SIMPLE", ""),
+		one("DESCRIBE SELECT n.first_name FROM newcomers n", "select_type", "VARCHAR", "SIMPLE", ""),
+		one("DESCRIBE newcomers", "Field", "VARCHAR", "first_name", ""),
+	} {
+		h.check(t, f)
+	}
+	// A name that only begins like a sequence table's is a table's.
+	h.check(t, one("SELECT s.a FROM seq_1_to_3_names s", "s.a", "VARCHAR", "Ada", unreadNote))
+	newHarness(true, nil, tables...).check(t, one("SELECT n.first_name AS a FROM newcomers n", "n.a", "VARCHAR", "Ada", ""))
 }

@@ -1,6 +1,8 @@
 package detect
 
 import (
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ProdMask/ProdMask/pkg/model"
@@ -11,10 +13,13 @@ type NameMatch struct {
 	Category model.Category
 	Words    string         // the words that matched, e.g. "first name"
 	Severity model.Severity // zero means the category default
+	Mask     string         // "" means the category's
 	Note     string
 	// Password marks a name that says a password is stored here: values
 	// that aren't hashes are then plain text or reversible encryption.
 	Password bool
+	// system marks the pass of a system one signs in to, as in soap_pass.
+	system bool
 	// Messages marks text written between people, such as private
 	// messages and notifications.
 	Messages bool
@@ -35,6 +40,9 @@ type nameRule struct {
 	after map[string]bool
 	// ctxExclude holds words of the table or parent keys that rule a name out.
 	ctxExclude map[string]bool
+	// system holds the words of systems one signs in to: the name must be
+	// such a system's (ofSystem).
+	system map[string]bool
 	// ctxPrefix lets a context word that starts with a tableCtx word count,
 	// for tables named with run-together words.
 	ctxPrefix bool
@@ -42,6 +50,7 @@ type nameRule struct {
 	// the key-shape guard and labels don't learn them.
 	keepOut bool
 	sev     model.Severity
+	mask    string // "" means the category's; a card's security code has its own
 	note    string
 }
 
@@ -144,19 +153,118 @@ func aboutMessages(tokens, ctx []string) bool {
 	return anyIn(all, messageWords) || (anyIn(all, pmWords) && anyIn(all, peopleWords))
 }
 
-// passwordWords reports whether a matched alternative names a password.
+// passwordWords reports whether a matched alternative names a password. A
+// pass key is a key, as a passkey is.
 func passwordWords(alt []string) bool {
-	for _, w := range alt {
+	for i, w := range alt {
+		if i+1 < len(alt) && alt[i+1] == "key" {
+			continue
+		}
 		switch w {
-		case "pass", "password", "passwords", "passphrase", "pw":
+		case "pass", "password", "passwords", "passphrase", "pw",
+			"passwort", "kennwort", "contrasena", "contrase\u00f1a", "senha", "haslo", "has\u0142o", "passe", "motdepasse", "wachtwoord":
 			return true
 		}
 	}
 	return false
 }
 
+const (
+	// ticketOrResult names what has a pass that is no password: a ticket, or
+	// a check that was passed.
+	ticketOrResult = "event events ticket tickets tests check checks health log logs report reports result results stats"
+	// passNot are the words that make a pass such a one: a season pass, a
+	// first pass, dkim_pass.
+	passNot = "season battle boarding day ski bus guest hall press vip visitor museum city first second third last single multi one two auto " +
+		"audit must through rate mark fail hit dkim spf dmarc delivery " + ticketOrResult
+)
+
+var (
+	// settingWords name a table of settings.
+	settingWords = words("settings setting config configs configuration conf options option params")
+	// connectionWords name what a system is signed in to, or as.
+	connectionWords = words("credentials credential connection connections server servers host hosts account accounts client clients " +
+		"provider providers gateway gateways integration integrations service services bind relay relays merchant merchants")
+	ticketWords = words("event events ticket tickets")
+	// Above a bare pass, what counts passed checks or keeps them too. In a
+	// name they say nothing of the kind: db_monitor_pass is a password.
+	ticketOrResultWords = words(ticketOrResult + " status monitor metrics history usage audit summary")
+	passNotWords        = words(passNot)
+	// Systems' words that a ticket's pass or a payment's result has too.
+	sharedWords = words("partner payment")
+)
+
+// ofSystem reports whether a name that ends in the alternative is a
+// system's. The system's word stands right before it (soap_pass), or
+// earlier with a word for a connection between (sms_provider_pass,
+// ldap_bind_pass). In a table of settings it may stand anywhere before it,
+// since a module's or a provider's name often stands between:
+// sms/acme/pass. In any other table it may not: mail_dmarc_pass is a
+// check's result, and partner or payment alone says too little there: a
+// partner_pass can be a ticket, and payment_pass a result. Where the name
+// is the alternative alone, what stands above it decides (signedInTo).
+func ofSystem(tokens, alt, ctx []string, systems map[string]bool) bool {
+	end := len(tokens)
+	for end > 0 && isDigits(tokens[end-1]) {
+		end--
+	}
+	before := tokens[:end-len(alt)]
+	if len(before) == 0 {
+		return signedInTo(ctx, systems)
+	}
+	last := before[len(before)-1]
+	if systems[last] && !sharedWords[last] {
+		return true
+	}
+	return (connectionWords[last] || slices.ContainsFunc(ctx, forSettings)) && anyIn(before, systems) && !anyIn(before, passNotWords)
+}
+
+// signedInTo reports whether what stands above a bare pass says it belongs
+// to a system one signs in to: a system's word beside another word, for
+// settings or for a connection, as in sms_gateways, ftp_servers, and
+// wp_options with acme_sms. The pass of partner_events is a ticket, and
+// that under acme_api_tests a result.
+func signedInTo(ctx []string, systems map[string]bool) bool {
+	if anyIn(ctx, ticketOrResultWords) {
+		return false
+	}
+	for _, s := range ctx {
+		if !systems[s] {
+			continue
+		}
+		for _, w := range ctx {
+			if w != s && (forSettings(w) || connectionWords[w]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// settingsEnds are the words for settings that a table's name may also end
+// in with nothing between. A server that keeps names in lower case, as one on
+// Windows does by default, makes appSetting appsetting.
+var settingsEnds = []string{"setting", "settings", "config", "configuration", "options"}
+
+// reAdOptions is the end of uploadoptions, threadoptions or leadoptions, which
+// are options. Any other word in adoptions, such as petadoptions, isn't.
+var reAdOptions = regexp.MustCompile(`(?:load|read|lead|head)options$`)
+
+// EndsInSettings reports whether a word of a table's name ends in a word for
+// settings, as appsetting does.
+func EndsInSettings(w string) bool {
+	return (!strings.HasSuffix(w, "adoptions") || reAdOptions.MatchString(w)) &&
+		slices.ContainsFunc(settingsEnds, func(end string) bool { return strings.HasSuffix(w, end) })
+}
+
+// forSettings reports whether a word above a name says that it is a setting's.
+func forSettings(w string) bool { return settingWords[w] || EndsInSettings(w) }
+
 // PeopleWord reports whether a word names people, as users or members do.
 func PeopleWord(w string) bool { return peopleWords[w] }
+
+// neverStored is the note on a card's security code.
+const neverStored = "card security codes must never be stored (PCI DSS)"
 
 var nameRules = buildRules()
 
@@ -175,30 +283,134 @@ func buildRules() []nameRule {
 	paymentWords := words("paypal ipn payment payments transaction transactions txn order orders donation donations " +
 		"invoice invoices checkout")
 	serviceWords := words("smtp mail ftp sftp ssh db database proxy imap")
+	// passSystems are the systems a shop's module signs in to, beside those.
+	// carriers and payment are where Magento keeps such modules' settings.
+	passSystems := words("smtp mail ftp sftp ssh db database proxy imap pop soap rest ws ldap gateway partner auth sms erp api mysql " +
+		"carrier carriers courier payment")
 	pwContext := words("login auth password credential credentials account accounts")
 	accountWords := words("account accounts login logins")
 	for w := range peopleWords {
 		pwContext[w], accountWords[w] = true, true
 	}
+	// Storing a card's security code at all breaks PCI DSS. It's emptied, where a
+	// card's other details are kept, and a name that says more, such as
+	// cvv_status, is one of those: what a check of the code answered.
+	securityCode := func(alts string) nameRule {
+		r := rule(model.CatCardMeta, tStr|tSmallInt, alts, "status state result results response resp avs check checks checked "+
+			"match matches matched mismatch ok valid validated validation verify verified require requires required optional skip "+
+			"attempts tries retry retries present presence provided indicator pass passed fail failed failure failures error errors "+
+			"message messages msg reason score type date time text help rule setting settings")
+		r.after = words("verification") // card_verification_code is a code
+		r.sev, r.mask, r.note = model.SeverityHigh, "null", neverStored
+		return r
+	}
+	const securityCodes = "cvv|cvc|cvv2|cvc2|card security code|cc security code|card verification value|card verification code|" +
+		"card verification number"
+	// cc_cid is Magento's, card_cvn CyberSource's; a bare cvn is also a car's
+	// calibration number.
+	const shortCodes = "cc cid|cc cvn|card cvn"
+	// apart keeps a rule's words from the key-shape guard: as words it knows,
+	// ccv and cid would make a label of the key maria cid.
+	apart := func(r nameRule) nameRule {
+		r.keepOut = true
+		return r
+	}
+	// numberRule is a rule for number columns, whose words must end the name,
+	// but for a trailing number.
+	numberRule := func(cat model.Category, types typeClass, alts, exclude string) nameRule {
+		r := rule(cat, types, alts, exclude)
+		r.last = true
+		return r
+	}
+	// numbered gives each word the ways a column spells its number out:
+	// contact_no, contact_number, contact_num.
+	numbered := func(names string) string {
+		var alts []string
+		for _, n := range strings.Split(names, "|") {
+			alts = append(alts, n+" no", n+" number", n+" num")
+		}
+		return strings.Join(alts, "|")
+	}
+	// ending lets a rule's words only end a name, but for a trailing number.
+	ending := func(r nameRule) nameRule {
+		r.last = true
+		return r
+	}
+	// Words that make a phone's or a national ID's name say something about it.
+	const phoneAbout = "verified verify verification confirmed type code country prefix ext extension " + timeWords +
+		" status notification notifications consent theme app device os version model brand optin opt template " +
+		"score scores pagescore interactive speed pagespeed menu breakpoint layout width height"
+	const idAbout = "type country expiry expires issued verified status exempt class rate rates amount percent included " +
+		"inclusive display request requested valid"
+	// Names of a phone that don't say phone, and other countries' own names for
+	// their national IDs.
+	const phoneWords = "landline|land line|contactno|mobileno|cellno|telno|mobno|phno"
+	const countryIDs = "aadhaar|aadhar|adhaar|adhar|cnic|dni|curp|cuil|cedula|personnummer|fodselsnummer|tckn|kimlik|" +
+		"emirates id|iqama|civil id|nric"
+	// A bare contact, cell or mob names other things too.
+	morePhones := numbered("contact|cell|mob|ph|gsm|viber") + "|" + phoneWords
+	moreIDs := "national identity|" + numbered("nic|nid") + "|" + countryIDs
+	// Before the last word they say that the first one is what the column holds:
+	// address_as_per_cnic is an address.
+	const linking = " per on in from of for by via with"
+	// Words that make a secret's name say something about one.
+	const secretNot = "count used limit type name " + timeWords + " version enabled ttl lifetime length scope scopes abilities"
+	// Words that make a password's name say something about one.
+	const passwordNot = "reset token changed change " + timeWords + " policy hint lifetime attempts failures failure strength algo " +
+		"algorithm requested nag generate endpoint lost " + passwordAbout
+	// The same, and passwordShown's, in German, Spanish, Portuguese, Polish,
+	// French and Dutch.
+	const foreignPasswordNot = "laenge l\u00e4nge staerke st\u00e4rke gueltigkeit g\u00fcltigkeit ablauf richtlinie regel regeln typ pflicht " +
+		"erlaubt vergessen aendern \u00e4ndern geaendert ge\u00e4ndert falsch fehlversuche hinweis " +
+		"longitud fortaleza caducidad tipo obligatoria olvidada olvidado recordar recuperar cambiar " +
+		"tamanho forca for\u00e7a validade expira obrigatoria obrigat\u00f3ria esqueci esquecida esquecido alterar alterada " +
+		"dlugosc d\u0142ugo\u015b\u0107 sila si\u0142a wymagane przypomnij przypomnienie zmiana " +
+		"longueur validite validit\u00e9 obligatoire oublie oubli\u00e9 perdu " +
+		"lengte sterkte geldigheid verplicht vergeten gewijzigd " +
+		"minimum minimo m\u00ednimo minimale maximum maximo m\u00e1ximo maximale"
+	const foreignPasswordShown = "seite feld farbe anzeigen pagina p\u00e1gina campo strona pole champ veld " +
+		"text texto texte tekst titel titulo titre"
+	// What a name says beside a birthday or a birth when it's a setting's or a
+	// mail's, and what it says after them when it's a gift's.
+	const birthdayAbout = "reminder email sent notification coupon discount min max minimum maximum"
+	const birthdayGift = "points point reward rewards bonus message messages"
 	rules := []nameRule{
 		func() nameRule {
 			r := rule(model.CatPasswordHash, tStr|tBin,
 				"password|passwords|user pass|pass hash|hashed pass|password hash|encrypted password|pass word",
-				"reset token changed change "+timeWords+" policy hint lifetime attempts failures failure strength algo algorithm requested "+
-					"nag generate endpoint lost "+passwordAbout)
+				passwordNot)
 			r.after = words(passwordShown)
 			return r
 		}(),
-		rule(model.CatSecret, tStr|tBin|tJSON,
-			"secret|secrets|api key|access key|secret key|private key|client secret|consumer secret|consumer key|"+
-				"auth key|access token|refresh token|auth token|remember token|reset token|rp token|activation key|"+
-				"session token|session tokens|verification token|api token|bearer token|webhook secret|signing secret|"+
-				"two factor secret|two factor recovery codes|recovery codes|recovery keys|otp secret|totp secret|mfa secret|"+
-				"passphrase|credentials|credential|license key|licence key|token|tokens|salt|smtp pass|mail pass|"+
-				"mailserver pass|email pass|app password|application password|login key|api signature|"+
-				"ftp pass|sftp pass|ssh pass|db pass|database pass|proxy pass|imap pass|pop pass|api pass|"+
-				"twitter ckey|twitter csecret|twitter asecret|twitter atoken",
-			"count used limit type name "+timeWords+" version enabled ttl lifetime length scope scopes abilities"),
+		func() nameRule {
+			r := rule(model.CatSecret, tStr|tBin|tJSON,
+				"secret|secrets|api key|access key|secret key|private key|client secret|consumer secret|consumer key|"+
+					"auth key|access token|refresh token|auth token|remember token|reset token|rp token|activation key|"+
+					"session token|session tokens|verification token|api token|bearer token|webhook secret|signing secret|"+
+					"two factor secret|two factor recovery codes|recovery codes|recovery keys|otp secret|totp secret|mfa secret|"+
+					"passphrase|credentials|credential|license key|licence key|token|tokens|salt|smtp pass|mail pass|"+
+					"mailserver pass|email pass|app password|application password|login key|api signature|"+
+					"ftp pass|sftp pass|ssh pass|db pass|database pass|proxy pass|imap pass|pop pass|api pass|"+
+					"twitter ckey|twitter csecret|twitter asecret|twitter atoken",
+				secretNot)
+			// How long one is good for: reset_token_minutes. Before it they say
+			// whose it is, as in opening_hours_api_key.
+			r.after = words("minutes hours days seconds")
+			return r
+		}(),
+		func() nameRule {
+			// Keys that say in their own name that they are secret.
+			r := rule(model.CatSecret, tStr|tBin, "encryption key|shared key", "public")
+			r.last, r.keepOut = true, true
+			return r
+		}(),
+		func() nameRule {
+			// A passkey, and an application's password written short. A
+			// season_pass_key, an in_app_pass and tickets.app_pass are tickets.
+			r := rule(model.CatSecret, tStr|tBin, "passkey|pass key|app pass", "in public "+passNot)
+			r.last, r.ctxExclude, r.keepOut = true, ticketWords, true
+			return r
+		}(),
 		// pass alone: a person's password (admin.pass), or a service's
 		// (smtp.pass), by the words around it. People, accounts and logins
 		// come first: mail and FTP servers keep their users' hashes in tables
@@ -222,6 +434,25 @@ func buildRules() []nameRule {
 			return r
 		}(),
 		func() nameRule {
+			// pass as the last word of a name that is a system's, one a shop's
+			// module signs in to (ofSystem): soap_pass, sms/general/pass, and
+			// a bare pass under acme_sms_settings or in sms_gateways. A word
+			// that says which account's may follow it: pass_live. With a word
+			// of its own, as event_pass in partner_events, the system above
+			// says nothing.
+			r := rule(model.CatSecret, tStr|tBin, "pass|pass live|pass prod|pass production|pass test|pass sandbox", "")
+			r.last, r.system, r.keepOut = true, passSystems, true
+			return r
+		}(),
+		func() nameRule {
+			// A password in German, Spanish, Portuguese, Polish, French and Dutch.
+			r := rule(model.CatPasswordHash, tStr|tBin,
+				"passwort|kennwort|contrasena|contrase\u00f1a|senha|haslo|has\u0142o|mot de passe|motdepasse|wachtwoord",
+				passwordNot+" "+foreignPasswordNot)
+			r.after, r.keepOut = words(passwordShown+" "+foreignPasswordShown), true
+			return r
+		}(),
+		func() nameRule {
 			// A POST log's newpass and oldpass; a game's current_pass isn't one.
 			r := rule(model.CatPasswordHash, tStr|tBin, "new pass|old pass|current pass", "")
 			r.last, r.tableCtx = true, pwContext
@@ -231,11 +462,21 @@ func buildRules() []nameRule {
 			"card number|cc number|credit card|card num|cc num|pan|ccnum|cardnum|card no|credit card number",
 			"last 4 four type brand expiry exp month year holder owner name token hash masked mask bin issuer "+
 				"country ss enc"),
+		securityCode(securityCodes),
+		apart(securityCode(shortCodes)),
 		func() nameRule {
-			// Storing a card's security code at all breaks PCI DSS.
-			r := rule(model.CatCardMeta, tStr|tSmallInt, "cvv|cvc|cvv2|cvc2|card security code|card code", "")
-			r.sev = model.SeverityHigh
-			r.note = "card security codes must never be stored (PCI DSS)"
+			// CCV is a payment company too: ccv_customer_name is a name.
+			r := apart(securityCode("ccv|ccv code|ccv number|ccv no|ccv enc|ccv encrypted"))
+			r.last = true
+			return r
+		}(),
+		rule(model.CatCardMeta, tStr|tSmallInt, securityCodes, ""),
+		apart(rule(model.CatCardMeta, tStr|tSmallInt, shortCodes, "")),
+		func() nameRule {
+			// Gift, loyalty and customer cards have a card_code too, so it keeps
+			// its value.
+			r := rule(model.CatCardMeta, tStr|tSmallInt, "card code", "")
+			r.sev, r.note = model.SeverityHigh, neverStored
 			return r
 		}(),
 		rule(model.CatCardMeta, tStr|tSmallInt|tBigInt|tEnum,
@@ -250,10 +491,17 @@ func buildRules() []nameRule {
 				"frequency preference preferences consent agreed accepted marketing color colour background image header footer "+
 				"heading text"),
 		rule(model.CatPhone, tStr|tBigInt|tNum,
-			"phone|phones|telephone|tel|mobile|fax|msisdn|cell phone|phone number|mobile number|whatsapp|sms number",
-			"verified verify verification confirmed type code country prefix ext extension "+timeWords+
-				" status notification notifications consent theme app device os version model brand optin opt template "+
-				"score scores pagescore interactive speed pagespeed menu breakpoint layout width height"),
+			"phone|phones|telephone|tel|mobile|fax|msisdn|cell phone|phone number|mobile number|whatsapp|sms number", phoneAbout),
+		// Here these words end the name: company_contact_no is a phone. Where more
+		// follows, other kinds come first; see the end of the list.
+		apart(ending(rule(model.CatPhone, tStr|tBigInt|tNum, morePhones, phoneAbout+linking))),
+		// In an INT, only the words that can't name a count or a flag, as mobile,
+		// fax and viber often do there, and only where they end the name, so
+		// phone_calls isn't one.
+		numberRule(model.CatPhone, tPlainInt,
+			"phone|telephone|msisdn|cell phone|"+numbered("phone|telephone|mobile"), phoneAbout),
+		apart(numberRule(model.CatPhone, tPlainInt,
+			numbered("contact|cell|mob|ph|gsm|viber|tel|fax|whatsapp|landline")+"|"+phoneWords, phoneAbout)),
 		rule(model.CatIPAddress, tStr|tInt|tBin|tInet,
 			"ip|ip address|ipv4|ipv6|remote addr|remote ip|client ip|x forwarded for|forwarded for|real ip|"+
 				"src addr|source addr|client addr|real addr|origin addr|local addr|dst addr|dest addr",
@@ -271,16 +519,33 @@ func buildRules() []nameRule {
 			"user url|website|web site|homepage|home page|author url|personal url|profile url|blog url|"+
 				"twitter|facebook|linkedin|instagram",
 			"id type enabled title"),
-		rule(model.CatDateOfBirth, tStr|tDate|tSmallInt,
-			"dob|birthday|birth date|date of birth|birth day|born|birth year|date birth|bday|birth month",
-			"reminder email sent notification coupon discount"),
+		func() nameRule {
+			r := rule(model.CatDateOfBirth, tStr|tDate|tSmallInt,
+				"dob|birthday|birth date|date of birth|birth day|born|birth year|date birth|bday|birth month",
+				birthdayAbout)
+			// Before the word they are a loyalty plugin's name: rewards_birthday is a person's.
+			r.after = words(birthdayGift)
+			return r
+		}(),
 		rule(model.CatNationalID, tStr,
 			"ssn|social security|national id|national insurance|nin|nino|tax id|tax vat|vat|vat id|vat number|"+
 				"tax number|tax code|fiscal code|codice fiscale|passport|passport number|id number|identity number|"+
 				"id card|identity card|driver license|drivers license|driving licence|driving license|afm|amka|cpf|cnpj|"+
-				"pesel|bsn|nif|nie",
-			"type country expiry expires issued verified status exempt class rate rates amount percent included "+
-				"inclusive display request requested valid"),
+				"pesel|bsn|nif|nie", idAbout),
+		apart(ending(rule(model.CatNationalID, tStr, moreIDs, idAbout+linking))),
+		func() nameRule {
+			// Only alone: order_id_no is an order's, emp_id_no an employer's.
+			r := apart(rule(model.CatNationalID, tStr, "id no|idno", ""))
+			r.exact = true
+			return r
+		}(),
+		// As a number, only IDs of digits, and only the words that can't name a
+		// reference, as tax_id usually does there, or an amount, as
+		// social_security_wages does.
+		numberRule(model.CatNationalID, tPlainInt|tBigInt,
+			"ssn|"+numbered("ssn")+"|social security|social security number|nin|afm|amka|cpf|cnpj|pesel|bsn", idAbout),
+		apart(numberRule(model.CatNationalID, tPlainInt|tBigInt,
+			"national id|"+numbered("national id|nic|nid|"+countryIDs)+"|"+countryIDs, idAbout)),
 		rule(model.CatBankAccount, tStr|tBigInt,
 			"iban|bank account|bank account number|account number|routing number|sort code",
 			"type name holder verified country currency status"),
@@ -401,6 +666,26 @@ func buildRules() []nameRule {
 			r.last, r.keepOut = true, true
 			return r
 		}(),
+		// A birth beside other words is a place, a rate or a weight as often,
+		// but not in a column of dates. Alone, in text, the values settle it;
+		// as a number it's often a count.
+		func() nameRule {
+			r := rule(model.CatDateOfBirth, tDate, "birth", "certificate cert "+birthdayAbout+" "+timeWords)
+			r.after = words(birthdayGift)
+			return r
+		}(),
+		func() nameRule {
+			r := rule(model.CatDateOfBirth, tStr, "birth", "")
+			r.exact = true
+			return r
+		}(),
+		// The same words anywhere in a name, once no other kind of data claims it:
+		// cnic_address is an address, contact_no_note a note.
+		apart(rule(model.CatPhone, tStr|tBigInt|tNum, morePhones, phoneAbout)),
+		apart(rule(model.CatNationalID, tStr, moreIDs, idAbout)),
+		// A bare gsm or viber is a phone only at the end: viber_username is a
+		// login.
+		apart(ending(rule(model.CatPhone, tStr|tBigInt|tNum, "gsm|viber", phoneAbout))),
 	}
 	return rules
 }
@@ -472,6 +757,12 @@ func anyPrefix(tokens []string, set map[string]bool) bool {
 
 var idWords = words("id ids uuid guid")
 
+// IDName reports whether a name ends in id, uuid or guid.
+func IDName(name string) bool {
+	ts := Tokens(name)
+	return len(ts) > 0 && idWords[ts[len(ts)-1]]
+}
+
 // MatchName applies the naming rules to the words of a column name or key.
 // ctx holds the words of the table name (or parent JSON keys); tc is the
 // column's type class. It returns nil when the name says nothing.
@@ -498,11 +789,14 @@ func MatchName(tokens, ctx []string, tc typeClass) *NameMatch {
 		if r.tableCtx != nil && !anyIn(ctx, r.tableCtx) && !(r.ctxPrefix && anyPrefix(ctx, r.tableCtx)) {
 			continue
 		}
+		if r.system != nil && !ofSystem(tokens, alt, ctx, r.system) {
+			continue
+		}
 		if (r.headNoun && !peopleHead(ctx)) || (r.msgs && (!aboutMessages(tokens, ctx) || msgThings[headWord(ctx)])) {
 			continue
 		}
-		return &NameMatch{Category: r.cat, Words: strings.Join(alt, " "), Severity: r.sev, Note: r.note,
-			Password: passwordWords(alt), Messages: r.msgs}
+		return &NameMatch{Category: r.cat, Words: strings.Join(alt, " "), Severity: r.sev, Mask: r.mask, Note: r.note,
+			Password: passwordWords(alt), system: r.system != nil, Messages: r.msgs}
 	}
 	return nil
 }

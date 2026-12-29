@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -113,6 +114,58 @@ func TestAnalyzeValuesRuleOutNames(t *testing.T) {
 	}
 }
 
+// A country, a region or a gender is kept as it is in a copy, so one name alone
+// isn't enough where the values are addresses.
+func TestAnalyzeAddressesInPlaces(t *testing.T) {
+	street := func(i int) string { return fmt.Sprintf("%d Alder Lane, Fernhollow", 10+i) }
+	mix := func(n, streets int, place string) []string {
+		out := repeat(n, place)
+		for i := range streets {
+			out[i] = street(i)
+		}
+		return out
+	}
+	long := strings.Repeat("a note about the order that somebody typed here ", 2)
+	for _, c := range []struct {
+		name   string
+		cat    model.Category
+		values []string
+		low    bool
+	}{
+		{"country", model.CatCountry, mix(40, 40, ""), true},
+		{"country", model.CatCountry, mix(40, 2, "Greece"), true}, // one in twenty
+		{"country", model.CatCountry, mix(41, 2, "Greece"), false},
+		{"nationality", model.CatCountry, mix(5, 1, "Greek"), true},
+		{"region", model.CatRegion, repeat(5, "Κηφισίας 44, Μαρούσι"), true},
+		{"gender", model.CatGender, repeat(5, long), true},
+		{"country", model.CatCountry, repeat(5, "210 555 0101"), true},
+		{"country", model.CatCountry, repeat(5, "Fernhollow,10,Alder Lane"), true},
+		{"country", model.CatCountry, []string{"United Kingdom of Great Britain and Northern Ireland", "GR", "300", "South Georgia and the South Sandwich Islands"}, false},
+		{"province", model.CatRegion, []string{"Region 12", "US-CA", "Île-de-France", "Bosnia and Herzegovina", "75"}, false},
+		{"province", model.CatRegion, repeat(5, "Περιφέρεια Ανατολικής Μακεδονίας και Θράκης"), false},
+		{"county", model.CatRegion, append(repeat(30, "La Matanza"), "25 de Mayo"), false},
+		// A code before the name, and a lone sign that isn't one of an address.
+		{"country", model.CatCountry, repeat(5, "840 - United States"), false},
+		{"region", model.CatRegion, repeat(5, "75 – Île de France"), false},
+		{"country", model.CatCountry, repeat(5, "United States - 840"), false},
+		{"gender", model.CatGender, repeat(5, "1 - Male"), false},
+		{"region", model.CatRegion, repeat(5, "Fernhollow - Alder Lane 12"), true},
+		{"region", model.CatRegion, repeat(5, "Alder Lane\n12\nFernhollow"), true},
+		{"region", model.CatRegion, repeat(5, long[:62]), true},
+		{"region", model.CatRegion, repeat(5, long[:60]), false},
+		{"gender", model.CatGender, []string{"f", "m", "prefer not to say", "non-binary"}, false},
+	} {
+		fs := Analyze(subject("customers", c.name, "varchar"), namedProfile(c.name, c.values...))
+		f := find(fs, c.cat, "")
+		if f == nil {
+			t.Fatalf("%s: got %+v", c.name, fs)
+		}
+		if low := f.Confidence == model.ConfidenceLow; low != c.low || low != strings.Contains(f.Note, "as an address has") {
+			t.Errorf("%s %q: %v, note %q", c.name, c.values[0], f.Confidence, f.Note)
+		}
+	}
+}
+
 // A ban list of email and IP addresses is free text no single check finds.
 func TestAnalyzeIdentifierLists(t *testing.T) {
 	fs := Analyze(subject("banfilters", "ban_content", "text"), namedProfile("ban_content", "spam@mail.fixture.gr", "203.0.113.7"))
@@ -215,6 +268,46 @@ func TestAnalyzeBirthdayParts(t *testing.T) {
 	}
 }
 
+// A birth isn't always a date: the column's type says so, or its values.
+func TestAnalyzeBareBirth(t *testing.T) {
+	dates := []string{"1985-03-12", "1979-11-02", "1991-07-23"}
+	for _, c := range []struct {
+		column, dataType string
+		values           []string
+		mask             string // "" for none, or a low-confidence match
+	}{
+		{"birth", "date", dates, "fake_date"},
+		{"birth", "datetime", dates, "fake_date"},
+		{"birth", "date", nil, "fake_date"},
+		{"user_birth", "date", dates, "fake_date"},
+		{"birth_dt", "date", dates, "fake_date"},
+		{"birth", "varchar", dates, "fake_date"},
+		{"birth", "varchar", nil, "fake_date"},
+		{"birth", "varchar", []string{"19850312", "19791102", "19910723"}, "null"},
+		{"birth", "varchar", []string{"Athens", "Berlin", "Oslo"}, ""},
+		{"birth", "int", []string{"3", "12", "40"}, ""},
+		{"birth", "decimal", []string{"1204.5", "1310.2"}, ""},
+		{"birth_place", "varchar", []string{"Athens 10431", "Berlin 10115"}, ""},
+		{"birth_rate", "decimal", []string{"1204.5", "1310.2"}, ""},
+		{"birth_weight", "int", []string{"3120", "2985"}, ""},
+		{"birth_certificate_issued", "date", dates, ""},
+		{"birth_updated_at", "datetime", dates, ""},
+		{"birth_cert", "date", dates, ""},
+		{"birth_reminder", "date", dates, ""},
+		{"birth_email", "datetime", dates, ""},
+		{"birth_notification", "date", dates, ""},
+	} {
+		fs := Analyze(subject("members", c.column, c.dataType), namedProfile(c.column, c.values...))
+		f, got := find(fs, model.CatDateOfBirth, ""), ""
+		if f != nil && f.Confidence != model.ConfidenceLow {
+			got = f.Mask
+		}
+		if got != c.mask {
+			t.Errorf("%s %s %q: got mask %q, want %q: %+v", c.column, c.dataType, c.values, got, c.mask, fs)
+		}
+	}
+}
+
 // Device IDs need opaque values to be sure of them. An IMEI stored as a
 // number gets a number, which a hash wouldn't be.
 func TestAnalyzeDeviceIDs(t *testing.T) {
@@ -257,6 +350,8 @@ func TestAnalyzeNumberColumns(t *testing.T) {
 		{"account_number", "bigint", []string{"12345678901", "98765432109"}, model.CatBankAccount, "fake_number"},
 		{"imei", "bigint", []string{"356938035643809", "490154203237518"}, model.CatDeviceID, "fake_number"},
 		{"mobile", "bigint", []string{"12125550101", "12125550102", "12125550103"}, model.CatPhone, "fake_phone"},
+		{"contact_no", "bigint", []string{"2025550101", "2025550102", "2025550103"}, model.CatPhone, "fake_phone"},
+		{"nic_no", "int", []string{"1234567", "2345678"}, model.CatNationalID, "fake_number"},
 		{"card_number", "bigint", []string{"4242424242424242", "5555555555554444"}, model.CatCardNumber, "test_card"},
 		{"gender", "int", []string{"1", "2", "1"}, model.CatGender, "keep"},
 		{"birth_year", "int", []string{"1985", "1990", "2001"}, model.CatDateOfBirth, "null"},

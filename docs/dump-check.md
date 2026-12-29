@@ -3,16 +3,24 @@
 `prodmask scan --dump FILE` reads a SQL dump file in place of a database and reports what a scan of that database would find in it. Run it on the dump your masking tool wrote, before the dump goes anywhere: it shows which columns and keys still look like personal data or secrets. It reads the file and nothing else. There is no server and no password, and it changes nothing.
 
 ```bash
-prodmask scan --dump shop-masked.sql.gz --fail-on high
+prodmask scan --dump shop-masked.sql.gz
 ```
 
 Reports hold names, counts and categories, never a value from the file.
+
+To fail a build on what a masked dump still holds, gate on [the leak check](leak-check.md#a-dump-file). It counts the real production values the dump still has, of [the kinds it checks](leak-check.md#what-counts), by keyed hashes of a sample of production:
+
+```bash
+prodmask leak-check compare --dump shop-masked.sql.gz --key-file leak.key --hashes shop.leakhashes.json --fail-on high
+```
+
+A gate on the scan itself fails on most masked dumps. A masker's fake values keep the shape of what they replace, and a column named for personal data is found by its name even when it's emptied.
 
 ## What it can't tell you
 
 Read this first, because "nothing found" is the result most people hope for.
 
-- **A finding is a shape.** The scan judges the names of columns and keys and the shape of the values in them: something that looks like an email address, a phone number or a key. A masked value can look the same as a real one, and a real one can look like nothing. A masker's fake addresses are found, and so is a real address that was left alone. To count real production values in a dump, use `prodmask leak-check compare --dump`, which looks for values from production by their keyed hashes.
+- **A finding is a shape.** The scan judges the names of columns and keys and the shape of the values in them: something that looks like an email address, a phone number or a key. A masked value can look the same as a real one, and a real one can look like nothing. A masker's fake addresses are found, and so is a real address that was left alone. To count real production values in a dump, use `prodmask leak-check compare --dump`, which looks for values from production by their keyed hashes. That count, not the scan's findings, is what to gate a masked dump on.
 - **It judges a sample.** By default, up to 300 rows of each table, the same rows a scan of a database reads, and every key of the key/value tables such as `wp_options` and `wp_postmeta`. A value in a row it didn't read isn't judged. Raise `--sample-rows` to read more.
 - **For a table with no integer key, it judges the first rows of the file.** A scan of a database reads the first rows the server returns. From a file, those are the first rows written, which are the same rows only when the dump was written in the table's natural order, as `mysqldump` writes it. A table whose first rows are masked and whose later rows aren't looks clean.
 - **Triggers, routines, events and views aren't judged.** Their bodies can hold values, such as a literal address in a trigger. The report says how many there are (the JSON report in `bodies_not_judged`), and it passes the gate. A trigger, routine or event whose body the reader can't follow isn't read, and fails the gate.
@@ -28,27 +36,30 @@ Read this first, because "nothing found" is the result most people hope for.
 
 ## Use it after each masker
 
-Check the file the masker wrote, in the form you will ship.
+Check the file the masker wrote, in the form you will ship. Gate on the leak check, which counts the real production values the file still holds, of the kinds it checks, and read the scan's report beside it. The leak check needs a hash file made from production with `prodmask leak-check hash`, [from a database](leak-check.md#hash) or [from a dump](leak-check.md#hash-from-a-dump), and the key it was made with.
 
 With `mysqldump` or `mariadb-dump`, dump the masked database to a file, keeping its structure:
 
 ```bash
 mysqldump --single-transaction --default-character-set=utf8mb4 --databases shop_staging > shop-masked.sql
-prodmask scan --dump shop-masked.sql --fail-on high
+prodmask leak-check compare --dump shop-masked.sql --key-file leak.key --hashes shop.leakhashes.json --fail-on high
+prodmask scan --dump shop-masked.sql
 ```
 
 With [gdpr-dump](https://github.com/Smile-SA/gdpr-dump), which writes a masked dump as it goes:
 
 ```bash
 gdpr-dump config.yaml > shop-masked.sql
-prodmask scan --dump shop-masked.sql --fail-on high
+prodmask leak-check compare --dump shop-masked.sql --key-file leak.key --hashes shop.leakhashes.json --fail-on high
+prodmask scan --dump shop-masked.sql
 ```
 
 With [myanon](https://github.com/ppomes/myanon), which masks a dump on its way through:
 
 ```bash
 myanon -f myanon.conf < shop.sql > shop-masked.sql
-prodmask scan --dump shop-masked.sql --fail-on high
+prodmask leak-check compare --dump shop-masked.sql --key-file leak.key --hashes shop.leakhashes.json --fail-on high
+prodmask scan --dump shop-masked.sql
 ```
 
 Compress the file if you like; `--dump` reads gzip as it is. The file is read twice, so it takes a path, not standard input, and it must not change while the scan runs.
@@ -74,6 +85,18 @@ Each one is listed in the report, under Warnings, with its line, its kind and wh
 
 The first 100 are listed, then a count. The reasons are a closed list: a statement kind it doesn't read (`UPDATE`, `LOAD DATA`, `CREATE TEMPORARY TABLE`), an expression in a row (`CONCAT(…)`, `NOW()`), a form of `INSERT` it doesn't read (`INSERT … SELECT`, `ON DUPLICATE KEY UPDATE`), a row with too many or too few values, a character set it doesn't decode, a file that ends inside a statement or inside quotes, an identifier longer than 256 bytes, an `ALTER TABLE` it doesn't follow, a table created twice with other columns, more than one statement before the delimiter (the `mysql` client sends everything up to the delimiter as one query, and the server runs each statement in it; when one after a `;` is a `SET`, `USE` or `DELIMITER`, the rest of the file isn't read either), a version comment some servers skip, where skipping it changes the statement (when skipping it can change the database, the SQL mode or the character set, the rest of the file isn't read either), and two that leave the rest of the file unread from that statement on: an SQL mode it can't work out, and a command of the `mysql` client's own, such as `\g` or a `use db` line with no `;`.
 
+### A dump that looks cut short
+
+A `mysqldump` or `mariadb-dump` that fails part-way closes the `INSERT` it was writing and stops, so every statement in the file reads, and through a pipe such as `mysqldump | gzip` its exit status is lost. So the reader looks for the end such a dump has. Under the first comment line of `mysqldump`, `mariadb-dump` or `mysqldump-php`, a dump saves settings at its start (`SET @OLD_SQL_MODE=@@SQL_MODE` and the like). A whole one puts them back at its end and closes with `-- Dump completed`. A dump with neither gets the warning that it looks cut short, and so does nearly any file that ends inside a statement. The JSON report then has `"cut_short": true` under `dump`. Several dumps in one file are each checked.
+
+`scan --fail-on` fails on such a dump even when it finds nothing, with status 1, since what's missing could hold a finding. For a file that was cut on purpose, such as one piece of a split dump, `--fail-except "the rest of the dump"` lets the gate pass, with a line on standard error; a finding or a statement that wasn't read still fails it. The last piece of a split dump usually holds such a statement, as it puts back an SQL mode that only the first piece saved, so check a dump before it's split if you can. `leak-check compare --fail-on` fails on a dump that looks cut short too, and takes the same words, for the dump it reads and for a hash file made from one. There, a table that's missing from the file needs its own `--fail-except`: see [the leak check](leak-check.md#a-dump-file).
+
+It's an inference from what the file holds:
+
+- A dump with nothing to go by isn't judged, and a cut between two of its statements isn't seen: one made with `--compact` or `--skip-comments`, by phpMyAdmin or another tool, or written by hand.
+- A dump whose tool wrote its end after an error isn't seen either: `mysqldump --force` goes on past the error, and some failures before the first table still write the last lines.
+- A piece of a dump that a splitter cut, with the dump's first lines and not its last, looks cut short too. So does a dump whose last lines were removed by hand, and a file whose last statement has no `;` after it: add the `;` rather than accept the file.
+
 ### Options
 
 | Flag | |
@@ -82,22 +105,28 @@ The first 100 are listed, then a count. The reasons are a closed list: a stateme
 | `--database NAME` | the database to scan, when the file holds tables of several |
 | `--sample-rows N` | rows judged of each table (default 300) |
 | `--no-samples` | judge names only, and read the file once |
+| `--fail-except "the rest of the dump"` | let a dump that [looks cut short](#a-dump-that-looks-cut-short) pass `--fail-on`; with `--dump`, the only other value it takes is `other Magento shops` |
 | `--preset`, `--format`, `--out`, `--force`, `--fail-on`, `--verbose`, `--no-color` | as for a database |
 
 These don't go with `--dump`, and give exit status 2: `--dsn` and `--project`, `--timeout` and `--meta-sample-rows` (which don't apply), `--config-out` (the starter config is for a copy made by reading the database), and `-` in place of a path. `$PRODMASK_DSN` isn't read, and a line on standard error says so when it's set.
 
 ## The gate
 
-`--fail-on` works as it does on a database, with one addition: a statement that wasn't read can hide a finding, so it fails the gate too.
+`--fail-on` works as it does on a database: a finding fails the gate, and so does a file with nothing to judge (no tables of the database, or only views), a statement that wasn't read, a dump that [looks cut short](#a-dump-that-looks-cut-short), or more than one Magento shop, since only one gets the checks that go by Magento's own names, such as for customer attributes and secret settings. A dump of the other shop's tables alone is checked in full.
+
+It fails on any column named or shaped like personal data or a secret whose finding is at or above `--fail-on`, so it suits a dump meant to leave personal data out altogether, such as an export of a shop's product tables alone. A masker's fakes keep their shape, and an emptied column keeps its name, so gate a masked dump on [the leak check](leak-check.md#a-dump-file) instead.
 
 | Case | Exit |
 |---|---|
 | a finding at or above `--fail-on` | 3, whatever else is unread |
+| no such finding, and no tables of the database or only views | 1, after the report, with a line on standard error |
 | no such finding, and a statement was left unread | 1, after the report, with a line on standard error |
-| everything read, nothing at the threshold | 0 |
+| none of these, and the dump holds more than one Magento shop | 1, after the report, with a line on standard error; with `--fail-except "other Magento shops"` 0, still with a line |
+| none of these, and the dump looks cut short | 1, after the report, with a line on standard error; with `--fail-except "the rest of the dump"` 0, still with a line |
+| none of these: everything read, nothing at the threshold | 0 |
 | no `--fail-on` | 0; the report lists everything |
-| a file with no rows | 0, with the warning that no values were judged |
-| unread statements of another database than the one checked | not counted |
+| a file with no rows | judged by names alone, with the warning that no values were judged: 3 if a name is a finding at or above `--fail-on`, else as above |
+| unread statements of another database than the one checked | not counted, but a file that ends inside one looks cut short |
 | an unread statement whose database can't be told | counted |
 | a gzip file that ends early or is damaged | 1, after the report of what was read, whatever `--fail-on` says |
 | a file that isn't a dump | 1, with no report |

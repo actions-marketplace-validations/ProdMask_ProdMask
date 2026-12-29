@@ -37,10 +37,11 @@ var ErrNotRepeatableRead = errors.New("the session did not take REPEATABLE READ,
 // start again with a new snapshot.
 //
 // The session reads TIMESTAMP values in UTC (time_zone '+00:00'), whatever
-// the server's zone, and starts with SET NAMES utf8mb4. Statement time
-// limits are off, since reading a whole table takes as long as it takes;
-// waits for metadata locks are bounded. The connection may idle for as long
-// as the server allows (wait_timeout at its maximum).
+// the server's zone, and starts with SET NAMES utf8mb4. A row limit the
+// server sets for every connection (sql_select_limit) is lifted. Statement
+// time limits are off, since reading a whole table takes as long as it
+// takes; waits for metadata locks are bounded. The connection may idle for
+// as long as the server allows (wait_timeout at its maximum).
 //
 // Only statements that keep the snapshot run, by the read-only rules a
 // scan's Session applies too: ExecContext takes SETs of session variables,
@@ -143,11 +144,19 @@ func (s *Snapshot) start(ctx context.Context, cfg *mysql.Config, opts SnapshotOp
 		// (2147483 on Windows), with a warning.
 		"SET SESSION wait_timeout = 31536000",
 	}
-	switch {
-	case flavor == "mariadb" && hasVariable(ctx, s.conn, "max_statement_time"):
-		stmts = append(stmts, "SET SESSION max_statement_time = 0")
-	case flavor == "mysql" && hasVariable(ctx, s.conn, "max_execution_time"):
-		stmts = append(stmts, "SET SESSION max_execution_time = 0")
+	limited, err := rowLimited(ctx, s.conn)
+	if err != nil {
+		return fmt.Errorf("read sql_select_limit: %w", err)
+	}
+	if limited {
+		stmts = append(stmts, "SET SESSION sql_select_limit = "+noRowLimit)
+	}
+	limit, err := timeLimitVariable(ctx, s.conn, flavor)
+	if err != nil {
+		return err
+	}
+	if limit != "" {
+		stmts = append(stmts, "SET SESSION "+limit+" = 0")
 	}
 	stmts = append(stmts,
 		"SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",

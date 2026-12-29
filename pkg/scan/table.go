@@ -11,13 +11,15 @@ import (
 )
 
 // tableReads is what a scan reads of one data table: its sample, its
-// key/value reads, the rows its row subjects read and the warnings they
-// left, and the sample's error, which the caller words.
+// key/value reads, the rows its row subjects read, with the warnings they
+// left and the reads that failed, and the sample's error, which the caller
+// words.
 type tableReads struct {
 	s         *sample.Sample
 	kv        *kvRead
 	rows      []rowRead
 	rowWarns  []string
+	rowFailed []model.Unfinished
 	sampleErr error
 }
 
@@ -34,7 +36,7 @@ func readTable(ctx context.Context, sess *dbconn.Session, sampler *sample.Sample
 	if r.kv != nil && r.kv.mode == modeSample && !r.kv.demoted {
 		r.kv.sampleKV(ctx, sampler, sess, t, meta, r.s, opts, b)
 	}
-	r.rows, r.rowWarns = readRowSubjects(ctx, sampler, t, pr)
+	r.rows, r.rowWarns, r.rowFailed = readRowSubjects(ctx, sampler, t, pr)
 	return r
 }
 
@@ -66,7 +68,8 @@ type TableVerdict struct {
 // prodmask mcp asks of a table a result column comes from. A key/value
 // table is read by sampling (SampleKeysOnly), with a key budget of its own.
 // A view, or another table that isn't data, is judged by its columns' names
-// and the presets' hints alone: sampling a view runs its query.
+// and the presets' hints alone: sampling a view runs its query. It gives
+// every flagged path inside the values, where a report lists 25 a column.
 func JudgeTable(ctx context.Context, sess *dbconn.Session, pr *preset.Result, t *model.Table, opts Options) TableVerdict {
 	if opts.MaxValueLen <= 0 {
 		opts.MaxValueLen = DefaultMaxValueLen
@@ -86,7 +89,7 @@ func JudgeTable(ctx context.Context, sess *dbconn.Session, pr *preset.Result, t 
 	}
 	ts := model.TableSummary{Name: t.Name, Kind: "table", RowsEstimate: t.RowsEstimate}
 	if !t.IsData() {
-		return TableVerdict{Findings: analyzeColumns(t, nil, pr, nil), Summary: ts}
+		return TableVerdict{Findings: analyzeColumns(t, nil, pr, nil, true), Summary: ts}
 	}
 	meta := KeyValueTable(t, pr)
 	if meta != nil {
@@ -103,6 +106,8 @@ func JudgeTable(ctx context.Context, sess *dbconn.Session, pr *preset.Result, t 
 		}
 	}
 	res := &model.Result{}
-	judgeTable(res, t, ts, meta, r.s, r.kv, r.rows, r.rowWarns, pr, scanLimits)
+	limits := scanLimits
+	limits.AllPaths = true
+	judgeTable(res, t, ts, meta, r.s, r.kv, r.rows, r.rowWarns, pr, limits)
 	return TableVerdict{Findings: res.Findings, Summary: res.Tables[0], SampleErr: r.sampleErr}
 }

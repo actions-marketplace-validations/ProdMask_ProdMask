@@ -48,6 +48,9 @@ type HashOptions struct {
 	// Pick picks a number below n, where a sample needs a random spot; nil
 	// picks at random. Only tests set it.
 	Pick func(n uint64) uint64
+	// SchemaRetry says how the schema is read again when the server's time
+	// limit stops a read.
+	SchemaRetry introspect.Retry
 }
 
 // source is one flagged column or key on production.
@@ -99,12 +102,12 @@ func Hash(ctx context.Context, sess *dbconn.Session, key Key, opts HashOptions) 
 	}
 	res, err := scan.Run(ctx, sess, scan.Options{
 		SampleRows: scan.DefaultSampleRows, MetaSampleRows: scan.DefaultMetaSampleRows, Samples: true,
-		Preset: opts.Preset, Version: opts.Version, Progress: opts.ScanProgress,
+		Preset: opts.Preset, Version: opts.Version, Progress: opts.ScanProgress, SchemaRetry: opts.SchemaRetry,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	schema, err := introspect.Load(ctx, sess.DB, sess.Database)
+	schema, err := introspect.LoadWith(ctx, sess.DB, sess.Database, opts.SchemaRetry)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -136,6 +139,11 @@ func Hash(ctx context.Context, sess *dbconn.Session, key Key, opts HashOptions) 
 	}
 	if opts.Progress != nil {
 		opts.Progress(len(plans), len(plans), "")
+	}
+	// With no column there is no file, and this line would turn seal's error
+	// into one about columns that couldn't be sampled.
+	if why, _ := model.PartOfDatabase(res.Unfinished); why != "" && len(f.Columns) > 0 {
+		f.LeftOut = append(f.LeftOut, model.LeakLeftOut{Location: model.RestOfDatabase, Why: why, NotRead: true})
 	}
 	return r.seal(res)
 }

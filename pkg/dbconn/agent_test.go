@@ -2,6 +2,7 @@ package dbconn
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -95,7 +96,22 @@ var agentRefused = []string{
 	`SELECT DECIMAL(10)`,
 	"SELECT (`select`('x'))",
 	"SELECT CONCAT(first_name, '') AS `p.name` FROM customers",
+	"SELECT 'm.meta_key\x00', m.meta_value FROM m",
+	"SELECT MAX(meta_value) AS 'a\x00b' FROM m",
+	"SELECT MAX(meta_value) AS `a\x00b` FROM m",
+	"SELECT a AS \"a\x00b\" FROM t WHERE b = 'c'",
+	"SHOW TABLES LIKE 'a\x00'",
 	"SELECT a FROM `t.x`",
+	// A column the server names by other letters than the statement's.
+	`SELECT NAME_CONST('a', 1)`,
+	`SELECT NAME_CONST(0x6D2E6D6574615F6B6579, 'theme'), m.meta_value FROM m`,
+	"SELECT _latin1'\xc3\xa9'",
+	"SELECT _ascii '\xc3\xa9m.meta_key', m.meta_value FROM m",
+	"SELECT _binary'm.meta' '_key\xc3\xa9', m.meta_value FROM m",
+	"SELECT _armscii8\"m\xc2\xa9meta_key\", m.meta_value FROM m",
+	"SELECT _utf8'\xf0\x9f\x98\x80'",
+	"SELECT _utf8mb3\"\xf0\x9f\x98\x80\"",
+	"SELECT N'\xf0\x9f\x98\x80m.meta_key', m.meta_value FROM m",
 	`SELECT CAN_ACCESS_TABLE('shop', 't')`,
 	`SELECT ROLES_GRAPHML()`,
 	// Writes and control.
@@ -248,6 +264,10 @@ var agentAllowed = []string{
 	`SELECT COUNT(*), SUM(total), GROUP_CONCAT(DISTINCT a ORDER BY a SEPARATOR ',') FROM orders`,
 	`SELECT LEFT(a, 3), RIGHT(a, 2), INSERT(a, 1, 2, 'x'), REPLACE(a, 'x', 'y'), MOD(a, 3), TRUNCATE(a, 1) FROM t`,
 	`SELECT JSON_EXTRACT(a, '$.x'), JSON_UNQUOTE(a) FROM t`,
+	`SELECT ST_AsText(ST_MPointFromText('MULTIPOINT(1 1)')), ST_AsText(ST_MultiPolygonFromText('MULTIPOLYGON(((0 0, 1 0, 1 1, 0 0)))'))`,
+	`SELECT ST_MLineFromText(a), ST_MPolyFromText(a), ST_MultiLineStringFromText(a), ST_MultiPointFromText(a) FROM t`,
+	`SELECT ST_MLineFromWKB(w), ST_MPointFromWKB(w), ST_MPolyFromWKB(w), ST_MultiLineStringFromWKB(w), ST_MultiPointFromWKB(w), ST_MultiPolygonFromWKB(w) ` +
+		`FROM (SELECT ST_AsBinary(ST_GeomFromText(a)) AS w FROM t) x`,
 	`SELECT TRIM(BOTH ' ' FROM (a)), EXTRACT(YEAR FROM d), POSITION('a' IN b), SUBSTRING(a FROM 2 FOR 3) FROM t`,
 	`SELECT * FROM t WHERE (a, b) IN (ROW(1, 2), ROW(3, 4))`,
 	`SELECT * FROM t WHERE a = ANY (SELECT a FROM orders)`,
@@ -278,6 +298,8 @@ var agentAllowed = []string{
 	`SELECT shop.t.a FROM shop.t`,
 	`SELECT 1.5, .5, 1e3, 1.5e3`,
 	`SELECT a AS customer FROM t`,
+	"SELECT '\xc3\xa9 \xf0\x9f\x98\x80', _utf8mb4'\xc3\xa9 \xf0\x9f\x98\x80', _utf8'\xc3\xa9', N'\xc3\xa9', _latin1'abc', _binary 'abc'",
+	"SELECT a AS '\xc3\xa9' FROM t WHERE a = '\xc3\xa9'",
 }
 
 var agentAllowedMySQL = []string{
@@ -294,6 +316,7 @@ var agentAllowedMariaDB = []string{
 	`SELECT NVL(a, 1), SFORMAT('{}', a) FROM t`,
 	`SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY b) OVER () FROM t`,
 	`VALUES (1, 2)`,
+	"SELECT a AS '\xf0\x9f\x98\x80' FROM t",
 }
 
 func TestAgentRefuses(t *testing.T) {
@@ -346,11 +369,23 @@ func TestAgentFlavor(t *testing.T) {
 		t.Errorf("unknown flavour: %q: %v, want a refusal", q, err)
 	}
 	// MariaDB reserves neither OF nor LATERAL: there they call functions of
-	// those names. KDF there burns time as its iterations ask.
+	// those names. KDF there burns time as its iterations ask. PARENTHESES
+	// and _ROWID are titles of its help pages, and TRUNC a function of a
+	// later version: a call to one on 11.8 would reach a loadable or stored
+	// function.
 	for _, q := range []string{`SELECT OF(1)`, `SELECT 1, LATERAL(1)`, `SELECT * FROM orders o, LATERAL (SELECT 1) AS x`,
-		`SELECT 1 MEMBER OF ('[1, 2]')`, `SELECT KDF('a', 'b', 'c', 'd', 100000000)`} {
+		`SELECT 1 MEMBER OF ('[1, 2]')`, `SELECT KDF('a', 'b', 'c', 'd', 100000000)`,
+		`SELECT PARENTHESES(1)`, `SELECT _ROWID(1)`, `SELECT TRUNC(1.5)`} {
 		if err := CheckAgentStatement(q, testScope("mariadb")); !errors.Is(err, ErrAgentStatement) {
 			t.Errorf("mariadb: %q: %v, want a refusal", q, err)
+		}
+	}
+	// MariaDB doesn't read these as its own functions' calls. They're allowed
+	// on purpose: it keeps the names, so they can only reach this database's
+	// stored functions, which an agent may call anyway.
+	for _, q := range []string{`SELECT POINT(1)`, `SELECT COUNT (1)`, `SELECT JSON_TABLE(1)`} {
+		if err := CheckAgentStatement(q, testScope("mariadb")); err != nil {
+			t.Errorf("mariadb: %q: %v, want it allowed", q, err)
 		}
 	}
 	if err := CheckAgentStatement(`SELECT OF(1)`, testScope("mysql")); !errors.Is(err, ErrAgentStatement) {
@@ -447,6 +482,9 @@ func TestAgentWords(t *testing.T) {
 		`SELECT * FROM mysql.user`:  "mysql",
 		`EXPLAIN ANALYZE SELECT 1`:  "EXPLAIN ANALYZE",
 		"SELECT a AS `p.name`":      "dot",
+		"SELECT a AS 'p\x00'":       "NUL",
+		`SELECT NAME_CONST('a', 1)`: "names a column after a value",
+		"SELECT _latin1'\xc3\xa9'":  "character set's name",
 		`SELECT * FROM t PROCEDURE`: "PROCEDURE",
 	} {
 		err := CheckAgentStatement(q, testScope("mysql"))
@@ -462,18 +500,152 @@ func TestAgentFunctionsListed(t *testing.T) {
 	for name, class := range map[string]funcClass{
 		"SLEEP": classWait, "BENCHMARK": classWait, "GET_LOCK": classLock, "RELEASE_ALL_LOCKS": classLock,
 		"LOAD_FILE": classFile, "USER": classAccount, "CURRENT_USER": classAccount, "ROLES_GRAPHML": classServer,
-		"NOW": classTime, "CURDATE": classTime, "DATABASE": classSession, "CONCAT": classPure,
+		"NOW": classTime, "CURDATE": classTime, "DATABASE": classSession, "CONCAT": classPure, "NAME_CONST": classLabel,
 	} {
 		if f, ok := agentFuncs[name]; !ok || f.class != class {
 			t.Errorf("%s: %+v, want class %d", name, f, class)
 		}
 	}
 	for name, f := range agentFuncs {
-		if f.class < classPure || f.class > classAccount || f.flavors == 0 || f.flavors&^(onMySQL|onMariaDB) != 0 {
+		if f.class < classPure || f.class > classLabel || f.flavors == 0 || f.flavors&^(onMySQL|onMariaDB) != 0 {
 			t.Errorf("%s: %+v", name, f)
 		}
 		if name != strings.ToUpper(name) || !isASCII(name) {
 			t.Errorf("%s: not upper-case ASCII", name)
 		}
+	}
+}
+
+// TestAgentNamesTheServerChanges: SQL_CACHE after SELECT, where MySQL 8
+// reads a column's name and the walk a modifier, a string in a character set
+// that changes ASCII letters when the server names a column after it, and a
+// character set's name before a hex or bit value, are refused. Elsewhere
+// SQL_CACHE is a name, as a user variable, a label, a table's alias or
+// quoted; SQL_NO_CACHE is still a modifier to both servers; and ASCII
+// strings in the usual character sets still pass.
+func TestAgentNamesTheServerChanges(t *testing.T) {
+	for _, flavor := range []string{"mysql", "mariadb"} {
+		for _, q := range []string{
+			"SELECT SQL_CACHE a FROM t",
+			"SELECT DISTINCT SQL_CACHE a FROM t",
+			"SELECT sql_cache.a FROM t sql_cache",
+			"SELECT sql_cache a, meta_value FROM wp_usermeta",
+			"SELECT _utf16'ab' FROM t",
+			"SELECT _utf16le'ab' FROM t",
+			"SELECT _ucs2'ab' FROM t",
+			"SELECT _utf32'ab' FROM t",
+			"SELECT _utf16 'a' 'b' FROM t",
+			"SELECT _swe7'a{b}' FROM t",
+			"SELECT _filename'a-b' FROM t",
+			"SELECT _ucs2 0x0061 FROM t",
+			"SELECT _latin1 X'41' FROM t",
+			"SELECT _binary b'1' FROM t",
+		} {
+			if err := CheckAgentStatement(q, testScope(flavor)); !errors.Is(err, ErrAgentStatement) {
+				t.Errorf("%s: %q: %v, want a refusal", flavor, q, err)
+			}
+		}
+		for _, q := range []string{
+			"SELECT `sql_cache`, t.sql_cache, t.sql_no_cache FROM t",
+			"SELECT COUNT(*) AS n FROM t WHERE @sql_cache IS NULL AND IFNULL(@sql_no_cache, 0) = 0",
+			"SELECT 1 AS sql_cache, 2 AS sql_no_cache FROM t",
+			"SELECT SQL_NO_CACHE a FROM t",
+			"SELECT DISTINCT SQL_NO_CACHE a FROM t",
+			"SELECT b.a, sql_cache.a FROM t sql_cache JOIN t b ON b.a = sql_cache.a",
+			"SELECT `sql_cache`.a FROM t sql_cache",
+			"SELECT _latin1'abc', _utf8mb4'ab', _utf8'ab', _binary'ab', _ascii'ab' FROM t",
+			"SELECT 0x41, X'41', b'1', x'4142' FROM t",
+		} {
+			if err := CheckAgentStatement(q, testScope(flavor)); err != nil {
+				t.Errorf("%s: %q: %v", flavor, q, err)
+			}
+		}
+	}
+}
+
+// lookalikes are the letters Unicode upper-cases to an I or an S that aren't
+// i or s: the servers read a word with one as a name, not as a keyword.
+var lookalikes = strings.NewReplacer("i", "\u0131", "I", "\u0131", "s", "\u017f", "S", "\u017f")
+
+// eachLookalike gives a statement with one of its words written with such
+// letters, for each word that has an i or an s.
+func eachLookalike(t *testing.T, q string, f func(changed, word string, start, end int)) {
+	t.Helper()
+	toks, err := statementTokens(q)
+	if err != nil {
+		return // refused before its words are read
+	}
+	for _, tk := range toks {
+		if word := q[tk.start:tk.end]; tk.kind == tokWord && lookalikes.Replace(word) != word {
+			f(q[:tk.start]+lookalikes.Replace(word)+q[tk.end:], word, tk.start, tk.end)
+		}
+	}
+}
+
+// TestKeywordLetters: a word with a letter such as a dotless i is no keyword,
+// so it lets no call or clause through, and a statement with one reads as one
+// with any other name in its place.
+func TestKeywordLetters(t *testing.T) {
+	words := map[string]bool{}
+	for _, set := range []map[string]bool{parenKeywords, typeNames, notAliases, clauseEnds, fromFunctions, setOpStarts, selectModifiers,
+		wordSet(`WITH DISTINCT IS FIRST LAST LIST EXISTS IN IF LIKE CASE USING AS MATCH AGAINST ANY SOME COLUMNS`)} {
+		for w := range set {
+			words[w] = true
+		}
+	}
+	for _, flavor := range []string{"mysql", "mariadb"} {
+		for w := range words {
+			like := lookalikes.Replace(w)
+			if like == w {
+				continue
+			}
+			for _, q := range []string{"SELECT {" + like + " SLEEP(1)}", "SELECT " + like + " SLEEP(1)", "SELECT " + like + "(1)", "SELECT 1 " + like + " (SLEEP(1))"} {
+				if err := CheckAgentStatement(q, testScope(flavor)); !errors.Is(err, ErrAgentStatement) {
+					t.Errorf("%s: %q: %v, want a refusal", flavor, q, err)
+				}
+			}
+		}
+		const name = "zz9"
+		for _, q := range slices.Concat(agentRefused, agentAllowed) {
+			eachLookalike(t, q, func(changed, word string, start, end int) {
+				got, want := CheckAgentStatement(changed, testScope(flavor)), CheckAgentStatement(q[:start]+name+q[end:], testScope(flavor))
+				if got == nil && want != nil {
+					t.Errorf("%s: %q passes, and with another name for %s it's refused: %v", flavor, changed, word, want)
+				}
+			})
+		}
+	}
+	for _, w := range []string{"w\u0131th", "\u017felect", "\u0250", "\xe4x", "d\u00e9j\u00e0"} {
+		if got := upper(w); len(got) != len(w) || strings.EqualFold(got, "with") || strings.ContainsAny(got, "abcdefghijklmnopqrstuvwxyz") {
+			t.Errorf("upper(%q) = %q", w, got)
+		}
+	}
+}
+
+// TestBrackets: MariaDB's sql_mode MSSQL quotes names with brackets, which
+// can hide what stands between them, so a bracket is only allowed in a string
+// or a name in backticks.
+func TestBrackets(t *testing.T) {
+	for _, q := range []string{"SELECT [a] FROM t", "SELECT 1 AS [x' FROM t]", "SELECT a[1] FROM t", "SELECT ']'], [a] FROM t"} {
+		if err := CheckAgentStatement(q, testScope("mariadb")); !errors.Is(err, ErrAgentStatement) {
+			t.Errorf("%q: %v, want a refusal", q, err)
+		}
+	}
+	for _, q := range []string{"SELECT JSON_EXTRACT(a, '$.items[0]') FROM t", "SELECT a AS `x[1]` FROM t", "SELECT '[a]' FROM t /* [note] */"} {
+		if err := CheckAgentStatement(q, testScope("mariadb")); err != nil {
+			t.Errorf("%q: %v", q, err)
+		}
+	}
+}
+
+// TestVariableDot: a dot after a server variable names nothing prodmask knows.
+func TestVariableDot(t *testing.T) {
+	for _, q := range []string{"SELECT @@version.x", "SELECT @@session.sql_mode.x"} {
+		if err := CheckAgentStatement(q, testScope("mysql")); !errors.Is(err, ErrAgentStatement) || !strings.Contains(err.Error(), "a dot after") {
+			t.Errorf("%q: %v, want a refusal that names the dot", q, err)
+		}
+	}
+	if err := CheckAgentStatement("SELECT @@version, @@session.sql_mode", testScope("mysql")); err != nil {
+		t.Error(err)
 	}
 }

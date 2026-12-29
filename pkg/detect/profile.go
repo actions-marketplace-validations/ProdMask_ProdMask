@@ -79,9 +79,12 @@ type Profile struct {
 	// Values that back or rule out other judgements: hardware IDs
 	// (Opaque), push notification tokens (Push), email addresses inside
 	// URLs (Inline), URLs and paths (URL), cryptocurrency addresses
-	// (Crypto), text with spaces and no merge tags (Spaced), and whole
-	// numbers (Whole).
-	Opaque, Push, Inline, URL, Crypto, Spaced, Whole int
+	// (Crypto), text with spaces and no merge tags (Spaced), whole numbers
+	// (Whole), and zeros among them (Zero).
+	Opaque, Push, Inline, URL, Crypto, Spaced, Whole, Zero int
+	// AddressLike counts values that are more than a country's or a region's
+	// name (addressLike).
+	AddressLike int
 
 	// pw counts what each value could be under a password's name, split by
 	// whether it mixes two or more kinds of character. pwMarks counts the
@@ -89,6 +92,8 @@ type Profile struct {
 	// across rows (LOCKED, ldap) from passwords people typed.
 	pw      [pwKinds][2]int
 	pwMarks map[uint64]int
+	// pwTyped counts the values that look typed as a password under any name.
+	pwTyped int
 	// ipNumbers counts the whole numbers that read as IPv4 addresses
 	// written as numbers (ipNumber). They count as addresses only in a
 	// column whose name says it holds them.
@@ -238,6 +243,10 @@ func lastName(path []string) int {
 	return -1
 }
 
+// Full reports whether the profile holds as many paths as it may, so that
+// its context decides which others count.
+func (p *Profile) Full() bool { return len(p.Paths) >= maxPaths }
+
 // pathContext is the context a path's name is judged in: the table's
 // words, the field's own name, then the keys above it.
 func (p *Profile) pathContext(keys []string) []string {
@@ -265,7 +274,8 @@ func (p *Profile) addScalar(t string) {
 	if reCode.MatchString(t) {
 		p.CodeLike++
 	}
-	if flagWords[strings.ToLower(t)] {
+	scalar := unwrapScalar(t)
+	if scalar == "" || flagWords[strings.ToLower(scalar)] { // s:0:""; is an empty setting
 		p.Flag++
 	}
 	switch {
@@ -277,9 +287,15 @@ func (p *Profile) addScalar(t string) {
 		p.FieldName++
 	}
 	p.MaxDigits = max(p.MaxDigits, countDigits(t))
-	p.addPassword(t)
+	if addressLike(t) {
+		p.AddressLike++
+	}
+	p.addPassword(scalar)
 	if reDigitsOnly.MatchString(t) {
 		p.Whole++
+	}
+	if t == "0" {
+		p.Zero++
 	}
 	if ipNumber(t) {
 		p.ipNumbers++

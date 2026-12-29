@@ -29,8 +29,8 @@ type rule struct {
 	mask    string
 	comment string
 	// low rules are written commented out: those with only low-confidence
-	// evidence, and those on a short unique column whose rule prodmask Pro
-	// chooses.
+	// evidence, those on a short unique column whose rule prodmask Pro
+	// chooses, and those of a formatSecret.
 	low bool
 }
 
@@ -39,6 +39,15 @@ type rule struct {
 // apart and uncommenting the line would stop prodmask Pro's plan at it.
 const leaveToPro = "prodmask Pro chooses the rule here: no rule this short keeps a unique column apart, " +
 	"so Pro picks one and the copy keeps it unique; leave this line commented"
+
+// oneSecret and cutPath end the comment on the line of a secret found by its
+// format alone (see formatSecret), the second on a path the scan cut.
+const (
+	oneSecret = "at least one value holds one, and a rule would change every value; " + clearsItself
+	cutPath   = "the scan's paths end at this depth, so a rule would empty everything below it; " + clearsItself
+
+	clearsItself = "prodmask Pro clears the secret itself; leave this line commented"
+)
 
 // proDefaults says what prodmask Pro does with the values of keys and paths
 // the starter can't write a rule for, in the notes that stand for them.
@@ -98,15 +107,34 @@ func (t *tableConf) commentOnly() bool {
 	return t.action == "" && !anyRules(t.columns) && !anyRules(t.keys)
 }
 
-// better reports whether finding a should decide the mask over b.
-func better(a, b model.Finding) bool {
-	if (a.Confidence == model.ConfidenceLow) != (b.Confidence == model.ConfidenceLow) {
-		return b.Confidence == model.ConfidenceLow
+// formatSecret reports a secret that only its format shows. One such value is
+// enough for a finding, whatever share of the values it is, and a rule would
+// empty them all: a map's key in one page would clear every page. Not one that a
+// foreign key joins to a column with a rule: that holds the same secrets.
+func formatSecret(f model.Finding) bool {
+	return f.Category == model.CatSecret && f.Source == "value" && !f.Joined
+}
+
+// weak reports whether a finding is too little for a live line.
+func weak(f model.Finding) bool {
+	return f.Confidence == model.ConfidenceLow || formatSecret(f)
+}
+
+// Live reports whether the starter config writes a finding's rule as a live
+// line, not as a comment.
+func Live(f model.Finding) bool { return !weak(f) && !f.ProChooses }
+
+// Better reports whether finding a should decide a column's mask over b. The
+// scan picks by it too where a foreign key's ends must take one mask, so
+// between two that are alike the category decides, not the order they come in.
+func Better(a, b model.Finding) bool {
+	if weak(a) != weak(b) {
+		return weak(b)
 	}
 	if a.Severity != b.Severity {
 		return a.Severity > b.Severity
 	}
-	return a.Confidence > b.Confidence
+	return cmp.Or(cmp.Compare(b.Confidence, a.Confidence), cmp.Compare(a.Category, b.Category)) < 0
 }
 
 // Header lines that say how to read the config.
@@ -174,7 +202,7 @@ func Write(w io.Writer, res *model.Result) error {
 		case !ok:
 			best[k] = f
 			keys = append(keys, k)
-		case better(f, old):
+		case Better(f, old):
 			best[k] = f
 			others[k] = append(others[k], old.Category.Label())
 		default:
@@ -186,7 +214,7 @@ func Write(w io.Writer, res *model.Result) error {
 		f := best[k]
 		// A short unique column's line is written commented out too: no rule
 		// keeps its values apart, so prodmask Pro chooses one.
-		r := &rule{mask: f.Mask, low: f.Confidence == model.ConfidenceLow || f.ProChooses}
+		r := &rule{mask: f.Mask, low: !Live(f)}
 		r.comment = f.Category.Label() + ", " + f.Confidence.String() + " confidence"
 		if f.KeyName {
 			r.comment = f.Category.Label() + " in the key name, " + f.Confidence.String() + " confidence"
@@ -202,6 +230,13 @@ func Write(w io.Writer, res *model.Result) error {
 		}
 		if f.ProChooses {
 			r.comment += "; " + leaveToPro
+		}
+		if formatSecret(f) {
+			why := oneSecret
+			if detect.CutHere(f.Path) {
+				why = cutPath
+			}
+			r.comment += "; " + why
 		}
 		t := get(f.Table)
 		var fd *field

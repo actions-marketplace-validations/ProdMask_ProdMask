@@ -72,8 +72,8 @@ type RowSubject struct {
 	// Where selects the rows. It is a constant written in the preset,
 	// never text from the database.
 	Where string
-	// IndexColumn must lead an index, so the rows are found without a
-	// full scan; without one the subject is skipped.
+	// IndexColumn must lead an index, so a server finds the rows without a
+	// full scan; without one the subject is skipped there.
 	IndexColumn string
 	Hint        *detect.Hint
 }
@@ -92,9 +92,11 @@ type Result struct {
 	Actions       map[string]TableAction
 	Relationships []model.Relationship
 	Prefixes      []string
+	OtherPrefixes []string // those of shops the checks leave out, whose tables link to one another all the same
 	SideEffects   []model.SideEffect
 	RowSubjects   []RowSubject
 	Warnings      []string
+	Unfinished    []model.Unfinished // the reads that failed and could hide something
 }
 
 // ColumnHint returns the preset hint for a column, if any.
@@ -109,6 +111,8 @@ type env struct {
 	schema  *model.Schema
 	res     *Result
 	timeout time.Duration
+
+	modeless []string // WooCommerce's services that are on, hold a key and name no mode
 }
 
 // Detect recognises platforms and collects their hints and side effects.
@@ -204,8 +208,32 @@ func (e *env) rel(platform, child, childCol, parent, parentCol string) {
 
 func (e *env) sideEffect(s model.SideEffect) { e.res.SideEffects = append(e.res.SideEffects, s) }
 
-// rows runs a small query and returns its rows as strings.
-func (e *env) rows(query string, args ...any) ([][]string, error) {
+// failed keeps a read that failed, for a gate to judge. Each read says what a
+// failure could hide: the highest severity among the side effects that are lost
+// with it, its own and those of the checks it decides about, or critical when
+// it adds keys to look up, since a value there can be a live secret.
+// SeverityNone means that nothing is lost but words.
+func (e *env) failed(hides model.Severity, err error) {
+	if err != nil && hides > model.SeverityNone {
+		e.res.Unfinished = append(e.res.Unfinished,
+			model.Unfinished{What: model.UnfinishedRead, CouldHide: hides, Why: dbconn.ErrorText(err)})
+	}
+}
+
+// tooMany says that a read gave its most, and that something can stand behind
+// that. For a gate, it counts as a read that failed, unless it hides nothing the
+// gate counts.
+func (e *env) tooMany(hides model.Severity, most, missing string) {
+	e.warn("read only the first " + most + ", so " + missing + " can be missing from this report")
+	if hides > model.SeverityNone {
+		e.res.Unfinished = append(e.res.Unfinished, model.Unfinished{What: model.UnfinishedRead, CouldHide: hides, Why: model.TooMany})
+	}
+}
+
+// rows runs a small query and returns its rows as strings. hides is what a
+// failure could hide, as failed says.
+func (e *env) rows(hides model.Severity, query string, args ...any) (out [][]string, err error) {
+	defer func() { e.failed(hides, err) }()
 	ctx, cancel := context.WithTimeout(e.ctx, e.timeout)
 	defer cancel()
 	rows, err := e.q.QueryContext(ctx, query, args...)
@@ -217,7 +245,6 @@ func (e *env) rows(query string, args ...any) ([][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out [][]string
 	raw := make([]sql.RawBytes, len(cols))
 	dest := make([]any, len(cols))
 	for i := range raw {
@@ -236,17 +263,19 @@ func (e *env) rows(query string, args ...any) ([][]string, error) {
 	return out, rows.Err()
 }
 
-// count runs a COUNT query.
-func (e *env) count(query string, args ...any) (int64, error) {
+// count runs a COUNT query. hides is what a failure could hide, as failed says.
+func (e *env) count(hides model.Severity, query string, args ...any) (int64, error) {
 	ctx, cancel := context.WithTimeout(e.ctx, e.timeout)
 	defer cancel()
 	var n int64
 	err := e.q.QueryRowContext(ctx, query, args...).Scan(&n)
+	e.failed(hides, err)
 	return n, err
 }
 
-// options reads selected rows of a key/value settings table.
-func (e *env) options(table, keyCol, valueCol string, keys []string) map[string]string {
+// options reads selected rows of a key/value settings table. hides is what a
+// failure could hide, as failed says.
+func (e *env) options(hides model.Severity, table, keyCol, valueCol string, keys []string) map[string]string {
 	out := map[string]string{}
 	if len(keys) == 0 || !e.has(table, keyCol, valueCol) {
 		return out
@@ -261,7 +290,7 @@ func (e *env) options(table, keyCol, valueCol string, keys []string) map[string]
 	for i, k := range keys {
 		args[i] = k
 	}
-	rows, err := e.rows(q, args...)
+	rows, err := e.rows(hides, q, args...)
 	if err != nil {
 		e.warn(fmt.Sprintf("could not read settings from %s: %s", table, dbconn.ErrorText(err)))
 		return out
@@ -286,16 +315,30 @@ func Safe(s string) string {
 	return "(unnamed)"
 }
 
+// The settings liveMode reads: the ones that are on in test mode, then the ones
+// that name the mode. Each holds one of liveWords, so a statement that asks only
+// for the rows with such a word leaves out no row liveMode can use.
+var (
+	testSettings = []string{"testmode", "test_mode", "sandbox", "sandbox_on", "sandbox_flag", "is_sandbox",
+		"sandbox_mode", "is_test_mode", "demo_mode"}
+	modeSettings = []string{"environment", "mode", "account_mode", "api_mode", "stripe_mode"}
+	liveWords    = []string{"mode", "sandbox", "environment"}
+)
+
+// holdsLiveWord is the SQL condition that a column holds one of liveWords.
+func holdsLiveWord(column string) string {
+	return column + " LIKE '%" + strings.Join(liveWords, "%' OR "+column+" LIKE '%") + "%'"
+}
+
 // liveMode reads the usual payment gateway settings. known is false when
 // none of them is present.
 func liveMode(kv map[string]string) (live, known bool) {
-	for _, k := range []string{"testmode", "test_mode", "sandbox", "sandbox_on", "sandbox_flag", "is_sandbox",
-		"sandbox_mode", "is_test_mode", "demo_mode"} {
+	for _, k := range testSettings {
 		if v, ok := kv[k]; ok {
 			return !yes(v), true
 		}
 	}
-	for _, k := range []string{"environment", "mode", "account_mode", "api_mode", "stripe_mode"} {
+	for _, k := range modeSettings {
 		if v, ok := kv[k]; ok {
 			switch strings.ToLower(strings.TrimSpace(v)) {
 			case "live", "production", "prod":

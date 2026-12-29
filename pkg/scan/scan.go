@@ -4,8 +4,11 @@
 package scan
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -33,6 +36,9 @@ type Options struct {
 	MaxValueLen    int
 	Version        string
 	Progress       func(done, total int, table string)
+	// SchemaRetry says how the schema is read again when the server's time
+	// limit stops a read.
+	SchemaRetry introspect.Retry
 }
 
 // Defaults for Options.
@@ -42,6 +48,10 @@ const (
 	DefaultKeySampleRows  = 20
 	DefaultMaxValueLen    = 4096
 )
+
+// noColumns is why a table the server lists without its columns wasn't
+// sampled. Every table has columns, so the scan hasn't checked this one.
+const noColumns = "the server lists none of its columns; the login may not be able to read it, or it was being changed"
 
 // Run scans the database behind the session.
 func Run(ctx context.Context, sess *dbconn.Session, opts Options) (*model.Result, error) {
@@ -62,12 +72,28 @@ func Run(ctx context.Context, sess *dbconn.Session, opts Options) (*model.Result
 		Warnings: append([]string(nil), sess.Warnings...),
 	}
 
-	schema, err := introspect.Load(ctx, sess.DB, sess.Database)
+	schema, err := introspect.LoadWith(ctx, sess.DB, sess.Database, opts.SchemaRetry)
 	if err != nil {
 		return nil, err
 	}
 	if len(schema.Tables) == 0 {
 		res.Warnings = append(res.Warnings, "the database has no tables, or the user cannot see them")
+	} else if err := introspect.WholeDatabase(ctx, sess.DB, sess.Database); err != nil {
+		why, more := dbconn.ErrorText(err), ""
+		switch {
+		case dbconn.IsDenied(err):
+			more = fmt.Sprintf(" (%s), and the server doesn't name what it leaves out", why)
+			why = model.NoRight
+		case errors.Is(err, introspect.ErrAskedTable):
+			why = err.Error()
+		}
+		res.Unfinished = append(res.Unfinished, model.Unfinished{What: model.RestOfDatabase, CouldHide: model.SeverityCritical, Why: why})
+		said, denied := model.PartOfDatabase(res.Unfinished)
+		said += more + ", so this report can lack tables and columns"
+		if denied {
+			said += fmt.Sprintf(". To show them all, grant the login SELECT and SHOW VIEW on `%s`.*", sess.Database)
+		}
+		res.Warnings = append(res.Warnings, said)
 	}
 
 	// Server-side timeouts stop slow statements; this is the backstop.
@@ -79,6 +105,7 @@ func Run(ctx context.Context, sess *dbconn.Session, opts Options) (*model.Result
 	res.Platforms = pr.Platforms
 	res.SideEffects = pr.SideEffects
 	res.Warnings = append(res.Warnings, pr.Warnings...)
+	res.Unfinished = append(res.Unfinished, pr.Unfinished...)
 
 	sampler := &sample.Sampler{DB: sess.DB, MaxValueLen: opts.MaxValueLen, Timeout: queryTimeout, Hex: hexColumn(pr)}
 	ids := infer.NewIDValues()
@@ -125,16 +152,30 @@ func Run(ctx context.Context, sess *dbconn.Session, opts Options) (*model.Result
 		}
 
 		var r tableReads
-		if opts.Samples {
+		why := "" // why the table's read isn't finished
+		switch {
+		case len(t.Columns) == 0:
+			ts.Error, why = noColumns, "no columns listed"
+		case opts.Samples:
 			r = readTable(ctx, sess, sampler, t, meta, pr, opts, b)
+			if r.kv != nil {
+				why = r.kv.stopped
+			}
 			if r.sampleErr != nil {
 				ts.Error = dbconn.ErrorText(r.sampleErr)
-				res.Warnings = append(res.Warnings, fmt.Sprintf("could not sample %s: %s", t.Name, ts.Error))
+				why = ts.Error
 			}
 			if r.s != nil {
 				ids.Collect(t, r.s)
 			}
 		}
+		if ts.Error != "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("could not sample %s: %s", t.Name, ts.Error))
+		}
+		if why != "" {
+			res.Unfinished = append(res.Unfinished, model.Unfinished{What: model.UnfinishedTable, CouldHide: model.SeverityCritical, Why: why})
+		}
+		res.Unfinished = append(res.Unfinished, r.rowFailed...)
 		judgeTable(res, t, ts, meta, r.s, r.kv, r.rows, r.rowWarns, pr, scanLimits)
 	}
 	if opts.Progress != nil {
@@ -142,11 +183,13 @@ func Run(ctx context.Context, sess *dbconn.Session, opts Options) (*model.Result
 	}
 	sort.SliceStable(res.Tables, func(i, j int) bool { return res.Tables[i].Name < res.Tables[j].Name })
 
-	inf := &infer.Inferrer{Schema: schema, IDs: ids, Prefixes: pr.Prefixes, Known: pr.Relationships}
+	inf := &infer.Inferrer{Schema: schema, IDs: ids, Prefixes: pr.Prefixes, OtherPrefixes: pr.OtherPrefixes, Known: pr.Relationships}
 	rels, warns := infer.Verify(ctx, sess.DB, ids, schema, inf.Relationships(), queryTimeout)
 	res.Relationships = rels
 	res.Warnings = append(res.Warnings, warns...)
 	weakenDeviceReferences(res, schema)
+	matchNumberLinks(res, schema)
+	matchTextLinks(res, schema)
 
 	detect.SortFindings(res.Findings)
 	sortRelationships(res.Relationships)
@@ -250,27 +293,202 @@ func weakenDeviceReferences(res *model.Result, schema *model.Schema) {
 		f.Note = note
 		changed[f.Table] = true
 	}
-	for i := range res.Tables {
-		ts := &res.Tables[i]
-		if !changed[ts.Name] {
+	recount(res, changed)
+}
+
+// matchNumberLinks gives the number columns that declared or confirmed links
+// join one rule, since a copy that replaces one end of a link alone breaks it.
+// Where their numbers are IDs, the columns hold references, and their findings
+// are lowered. Otherwise all of them take the best finding among them. Only
+// masks that make another number count: a column that's emptied points at
+// nothing, and kept ones still match.
+func matchNumberLinks(res *model.Result, schema *model.Schema) {
+	type end struct{ table, column string }
+	type link struct{ child, parent end }
+	var links []link
+	columns := map[end]*model.Column{}
+	for _, r := range res.Relationships {
+		if (r.Status != model.RelDeclared && r.Status != model.RelConfirmed) || len(r.ChildColumns) == 0 ||
+			len(r.ParentColumns) != len(r.ChildColumns) || r.TypeColumn != "" {
 			continue
 		}
-		ts.Findings, ts.Highest = 0, model.SeverityNone
-		for _, f := range res.Findings {
-			if f.Table == ts.Name && f.Confidence > model.ConfidenceLow {
-				ts.Findings++
-				ts.Highest = max(ts.Highest, f.Severity)
+		ct, pt := schema.Table(r.ChildTable), schema.Table(r.ParentTable)
+		if ct == nil || pt == nil {
+			continue
+		}
+		// A link of two columns or more joins them pair by pair, in its order. One
+		// into its own table can name a column on both sides, which joins nothing.
+		for i := range r.ChildColumns {
+			cc, pc := ct.Column(r.ChildColumns[i]), pt.Column(r.ParentColumns[i])
+			if cc == nil || pc == nil || cc == pc || !sample.IsInteger(cc) || !sample.IsInteger(pc) {
+				continue
 			}
+			l := link{end{ct.Name, cc.Name}, end{pt.Name, pc.Name}}
+			columns[l.child], columns[l.parent] = cc, pc
+			links = append(links, l)
+		}
+	}
+	whole := func(f *model.Finding) (end, bool) {
+		e := end{f.Table, f.Column}
+		return e, columns[e] != nil && f.Path == "" && f.MetaKey == "" && f.Where == "" && !f.KeyName && f.Confidence > model.ConfidenceLow
+	}
+	judged := map[end]*model.Finding{} // each column's most severe finding on its whole value
+	for i := range res.Findings {
+		f := &res.Findings[i]
+		if e, ok := whole(f); ok && (judged[e] == nil || f.Severity > judged[e].Severity) {
+			judged[e] = f
+		}
+	}
+
+	// The links join the columns into groups: next leads from one to the last
+	// of its group, which stands for it.
+	next := map[end]end{}
+	last := func(e end) end {
+		for n, ok := next[e]; ok; n, ok = next[e] {
+			if m, ok := next[n]; ok {
+				next[e] = m // halves the way for the next call
+			}
+			e = n
+		}
+		return e
+	}
+	var ends []end
+	points := map[end]bool{} // the columns that point at another, once each
+	for _, l := range links {
+		if clears(judged[l.child]) || clears(judged[l.parent]) {
+			continue
+		}
+		for _, e := range []end{l.parent, l.child} {
+			if _, ok := points[e]; !ok {
+				points[e], ends = false, append(ends, e)
+			}
+		}
+		points[l.child] = true
+		if a, b := last(l.child), last(l.parent); a != b {
+			next[a] = b
+		}
+	}
+	// The columns that point at none come first, then by name, so the order of
+	// the links settles nothing.
+	sort.Slice(ends, func(i, j int) bool {
+		a, b := ends[i], ends[j]
+		if points[a] != points[b] {
+			return points[b]
+		}
+		return cmp.Or(cmp.Compare(a.table, b.table), cmp.Compare(a.column, b.column)) < 0
+	})
+	type group struct {
+		best        *model.Finding // its best finding whose mask makes another number
+		from, id    end            // the columns of that finding, and of its IDs
+		named, data bool           // what its columns that point at none are: named an ID, or anything else
+		filled      bool           // the server fills one of its columns
+	}
+	// A finding is sure when the values match it, or when its name is a national
+	// ID's, which no value can prove. An unsure one on columns that all lead to
+	// an ID is a reference's name.
+	sure := func(f *model.Finding) bool {
+		return f.Confidence == model.ConfidenceHigh || f.Category == model.CatNationalID
+	}
+	references := func(g *group) bool { return g.filled || g.named && !g.data && !sure(g.best) }
+	groups := map[end]*group{}
+	for _, e := range ends {
+		g := groups[last(e)]
+		if g == nil {
+			g = &group{}
+			groups[last(e)] = g
+		}
+		f := judged[e]
+		if fakes(f) && (g.best == nil || sure(f) && !sure(g.best) || sure(f) == sure(g.best) && f.Severity > g.best.Severity) {
+			g.best, g.from = f, e
+		}
+		switch {
+		case columns[e].AutoIncrement():
+			g.filled, g.id = true, e
+		case points[e]:
+		case detect.IDName(e.column) && !fakes(f):
+			g.named, g.id = true, cmp.Or(g.id, e)
+		default:
+			g.data = true
+		}
+	}
+
+	changed := map[string]bool{}
+	out := res.Findings[:0:0]
+	for _, f := range res.Findings {
+		if e, ok := whole(&f); ok {
+			g := groups[last(e)]
+			switch {
+			case g == nil || g.best == nil:
+			case references(g):
+				if fakes(&f) {
+					f.Confidence, f.Severity = model.ConfidenceLow, model.SeverityLow
+					id := g.id.table + "." + g.id.column
+					note := "relationships join this column to " + id + ", so it holds references"
+					if !g.filled {
+						note = "relationships join this column to " + id + ": it's likely a reference; if " + id +
+							" holds the numbers themselves, mask both the same way"
+					}
+					f.Note = addNote(f.Note, note)
+					changed[e.table] = true
+				}
+			case judged[e].Mask != g.best.Mask:
+				continue // the group's finding takes its place
+			}
+		}
+		out = append(out, f)
+	}
+	for _, e := range ends {
+		g := groups[last(e)]
+		if g.best == nil || references(g) || judged[e] != nil && judged[e].Mask == g.best.Mask {
+			continue
+		}
+		f := *g.best // its source stays what found it
+		f.Table, f.Column, f.RowMasks, f.Sampled, f.Matched, f.Note = e.table, e.column, nil, 0, 0, ""
+		f.Reasons = []string{"relationships join it to " + g.from.table + "." + g.from.column + ", so both take one mask"}
+		if schema.Table(e.table).SinglePK() == columns[e] {
+			f.Note = sameNumbers
+		}
+		out = append(out, f)
+		changed[e.table] = true
+	}
+	res.Findings = out
+	recount(res, changed)
+}
+
+// sameNumbers is the note on a number key that a copy replaces.
+const sameNumbers = "a column that holds the same numbers with no foreign key needs the same mask too"
+
+// fakes reports a finding whose mask makes another value of the original's
+// kind, and clears one whose mask empties the column.
+func fakes(f *model.Finding) bool {
+	return f != nil && (strings.HasPrefix(f.Mask, "fake_") || f.Mask == "test_card")
+}
+
+func clears(f *model.Finding) bool { return f != nil && !fakes(f) && f.Mask != "keep" }
+
+// recount redoes the counts of the tables whose findings changed.
+func recount(res *model.Result, changed map[string]bool) {
+	tables := map[string]*model.TableSummary{}
+	for i := range res.Tables {
+		if ts := &res.Tables[i]; changed[ts.Name] {
+			ts.Findings, ts.Highest = 0, model.SeverityNone
+			tables[ts.Name] = ts
+		}
+	}
+	for _, f := range res.Findings {
+		if ts := tables[f.Table]; ts != nil && f.Confidence > model.ConfidenceLow {
+			ts.Findings++
+			ts.Highest = max(ts.Highest, f.Severity)
 		}
 	}
 }
 
-func analyzeColumns(t *model.Table, s *sample.Sample, pr *preset.Result, meta *preset.MetaTable) []model.Finding {
+func analyzeColumns(t *model.Table, s *sample.Sample, pr *preset.Result, meta *preset.MetaTable, allPaths bool) []model.Finding {
 	words := detect.Tokens(t.Name)
 	pk := t.SinglePK()
 	var out []model.Finding
 	for _, c := range t.Columns {
-		if c.AutoIncrement() || (c == pk && sample.IsInteger(c)) {
+		if c.AutoIncrement() {
 			continue
 		}
 		if meta != nil && (strings.EqualFold(c.Name, meta.Key) || strings.EqualFold(c.Name, meta.Value)) {
@@ -278,7 +496,7 @@ func analyzeColumns(t *model.Table, s *sample.Sample, pr *preset.Result, meta *p
 		}
 		sub := detect.Subject{
 			Table: t.Name, Column: c.Name, Name: c.Name, DataType: c.DataType, Context: words,
-			Hint: pr.ColumnHint(t.Name, c.Name),
+			Hint: pr.ColumnHint(t.Name, c.Name), AllPaths: allPaths,
 		}
 		var p *detect.Profile
 		if s != nil {
@@ -298,7 +516,17 @@ func analyzeColumns(t *model.Table, s *sample.Sample, pr *preset.Result, meta *p
 				}
 			}
 		}
-		out = append(out, detect.Analyze(sub, p)...)
+		found := detect.Analyze(sub, p)
+		if c == pk && sample.IsInteger(c) {
+			// A number key is judged by its name alone: its values are IDs, which
+			// read as cards or phone numbers by chance. A key can't be emptied, so
+			// only a mask that makes another number says anything of it.
+			found = slices.DeleteFunc(found, func(f model.Finding) bool { return f.Source == "value" || !fakes(&f) })
+			for i := range found {
+				found[i].Note = addNote(found[i].Note, sameNumbers)
+			}
+		}
+		out = append(out, found...)
 	}
 	return out
 }
@@ -336,7 +564,9 @@ var metaPairs = [][2]string{
 }
 
 // vagueKeys are key columns that say little on their own: their table's
-// name must have a settings word, and their tables get no key-shape guard.
+// name must have a settings word, and then they get no key-shape guard, or
+// end in one (detect.EndsInSettings). That says less: stockoptions may hold
+// people and what they own, so there they get it.
 var vagueKeys = map[string]bool{"name": true, "path": true, "param": true}
 
 var settingsWords = map[string]bool{"meta": true, "metadata": true, "option": true, "options": true,
@@ -379,7 +609,8 @@ func anyWord(ws []string, set map[string]bool) bool {
 // read, so a pair with one isn't a key/value table.
 func genericMeta(t *model.Table, pr *preset.Result) *preset.MetaTable {
 	tw := detect.Tokens(t.Name)
-	settings := anyWord(tw, settingsWords)
+	word := anyWord(tw, settingsWords)
+	settings := word || slices.ContainsFunc(tw, detect.EndsInSettings)
 	lowerName := strings.ToLower(t.Name)
 	labels := !settings && (anyWord(tw, labelTableWords) || strings.Contains(lowerName, "i18n") ||
 		strings.Contains(lowerName, "l10n"))
@@ -389,10 +620,10 @@ func genericMeta(t *model.Table, pr *preset.Result) *preset.MetaTable {
 	}
 	for _, pair := range metaPairs {
 		k, v := t.Column(pair[0]), t.Column(pair[1])
-		if v == nil || !sample.Sampleable(v) || !textKey(k) || (vagueKeys[pair[0]] && !settings) {
+		if v == nil || !sample.Sampleable(v) || !textKey(k) || (vagueKeys[pair[0]] && !settings) || hinted(k, v) {
 			continue
 		}
-		return &preset.MetaTable{Key: k.Name, Value: v.Name, Labels: labels, Guard: !vagueKeys[pair[0]]}
+		return &preset.MetaTable{Key: k.Name, Value: v.Name, Labels: labels, Guard: !vagueKeys[pair[0]] || !word}
 	}
 	for _, k := range t.Columns {
 		lower := strings.ToLower(k.Name)

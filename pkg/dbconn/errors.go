@@ -17,6 +17,12 @@ const (
 	errMySQLExecutionOld = 1907 // ER_QUERY_TIMEOUT before MySQL 5.7.8
 )
 
+// Server error numbers for a read that the login has no right to.
+const (
+	errDatabaseDenied = 1044 // ER_DBACCESS_DENIED_ERROR
+	errTableDenied    = 1142 // ER_TABLEACCESS_DENIED_ERROR
+)
+
 // ErrorText describes a failed statement without quoting the server's
 // message, which can repeat bound arguments or bytes from a row. Reports and
 // warnings use it for every statement that reads keys or values. A
@@ -41,16 +47,31 @@ func ErrorText(err error) string {
 	return "query failed"
 }
 
+// IsDenied reports whether the server refused to read a table because the login
+// has no right to it.
+func IsDenied(err error) bool {
+	var my *mysql.MySQLError
+	return errors.As(err, &my) && (my.Number == errDatabaseDenied || my.Number == errTableDenied)
+}
+
 // IsTimeout reports whether a statement was stopped by the client or server
 // time limit.
 func IsTimeout(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || IsServerTimeLimit(err) {
 		return true
 	}
 	var my *mysql.MySQLError
+	return errors.As(err, &my) && my.Number == errQueryInterrupted
+}
+
+// IsServerTimeLimit reports whether the server's own time limit stopped a
+// statement: MariaDB's max_statement_time or MySQL's max_execution_time. A
+// statement someone killed (1317) isn't one.
+func IsServerTimeLimit(err error) bool {
+	var my *mysql.MySQLError
 	if errors.As(err, &my) {
 		switch my.Number {
-		case errQueryInterrupted, errMariaDBStatement, errMySQLExecution, errMySQLExecutionOld:
+		case errMariaDBStatement, errMySQLExecution, errMySQLExecutionOld:
 			return true
 		}
 	}

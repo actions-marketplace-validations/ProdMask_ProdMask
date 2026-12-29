@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ProdMask/ProdMask/pkg/detect"
 	"github.com/ProdMask/ProdMask/pkg/model"
 	"github.com/ProdMask/ProdMask/pkg/preset"
 	"github.com/ProdMask/ProdMask/pkg/sample"
@@ -787,19 +789,31 @@ func TestDumpRowSubjects(t *testing.T) {
 	}
 }
 
-func TestDumpRowSubjectWithoutIndex(t *testing.T) {
-	var b strings.Builder
-	b.WriteString(wpPosts(""))
-	b.WriteString("INSERT INTO `wp_posts` VALUES (1,'user_request','req@shop.example');\n")
-	res, _ := scanDump(t, b.String(), nil)
-	want := "skipped the rows where post_type = 'user_request' in wp_posts: no index on post_type"
-	if !strings.Contains(strings.Join(res.Warnings, "\n"), want) {
-		t.Errorf("warnings %v, want %q", res.Warnings, want)
+// TestRowSubjectWithoutIndex: without an index on post_type, a server would
+// have to read all of wp_posts to find the privacy requests, so a scan leaves
+// them out, warns, and counts the check for the gate. A dump is read whole
+// anyway, so there they are read.
+func TestRowSubjectWithoutIndex(t *testing.T) {
+	res, _ := scanDump(t, wpPosts("")+"INSERT INTO `wp_posts` VALUES (1,'user_request','req@shop.example');\n", nil)
+	if len(res.Warnings) > 0 || len(res.Unfinished) > 0 {
+		t.Errorf("a dump: warnings %q and unfinished %v, want none", res.Warnings, res.Unfinished)
 	}
-	for _, f := range res.Findings {
-		if f.Table == "wp_posts" && f.Where != "" && f.Sampled > 0 {
-			t.Errorf("a row subject was read without an index: %+v", f)
-		}
+	if !slices.ContainsFunc(res.Findings, func(f model.Finding) bool {
+		return f.Table == "wp_posts" && f.Where != "" && f.Category == model.CatEmail && f.Sampled == 1
+	}) {
+		t.Errorf("a dump: the requests' titles weren't read: %+v", res.Findings)
+	}
+
+	posts := &model.Table{Name: "wp_posts", Columns: []*model.Column{{Name: "post_type"}, {Name: "post_title"}}}
+	pr := &preset.Result{RowSubjects: []preset.RowSubject{{Table: "wp_posts", Column: "post_title", Where: "post_type = 'user_request'", IndexColumn: "post_type",
+		Hint: &detect.Hint{Category: model.CatEmail}}}}
+	rows, warnings, unfinished := readRowSubjects(context.Background(), nil, posts, pr)
+	want := []string{"skipped the rows where post_type = 'user_request' in wp_posts: no index on post_type"}
+	if len(rows) > 0 || !slices.Equal(warnings, want) {
+		t.Errorf("a server: %d reads and warnings %q, want none and %q", len(rows), warnings, want)
+	}
+	if want := []model.Unfinished{{What: "platform read", CouldHide: model.SeverityHigh, Why: "no index"}}; !slices.Equal(unfinished, want) {
+		t.Errorf("a server: unfinished %v, want %v", unfinished, want)
 	}
 }
 
@@ -1026,4 +1040,31 @@ func ikeyOf(k *big.Int) ikey {
 		panic("a key the tests built doesn't parse: " + k.String())
 	}
 	return key
+}
+
+// TestApplicationPasswords checks that a copy is told to leave WordPress's
+// application passwords out: the value is a list, which no staging password
+// fits. WordPress 6.8 and later store them with another hash.
+func TestApplicationPasswords(t *testing.T) {
+	for name, hash := range map[string]string{
+		"before WordPress 6.8": "$P$B" + strings.Repeat("x7Y", 10),
+		"WordPress 6.8":        "$generic$" + strings.Repeat("aB3+", 10),
+	} {
+		list := fmt.Sprintf(`a:1:{i:0;a:3:{s:4:"name";s:9:"Phone app";s:8:"password";s:%d:"%s";s:7:"created";i:1766000000;}}`, len(hash), hash)
+		res, _ := scanDump(t, wpPosts("")+
+			"CREATE TABLE `wp_users` (`ID` bigint unsigned NOT NULL AUTO_INCREMENT, `user_login` varchar(60), `user_pass` varchar(255), PRIMARY KEY (`ID`));\n"+
+			"CREATE TABLE `wp_usermeta` (`umeta_id` bigint unsigned NOT NULL AUTO_INCREMENT, `user_id` bigint unsigned NOT NULL, "+
+			"`meta_key` varchar(255), `meta_value` longtext, PRIMARY KEY (`umeta_id`), KEY `meta_key` (`meta_key`(191)));\n"+
+			"INSERT INTO `wp_usermeta` VALUES (1,1,'_application_passwords','"+list+"');\n", nil)
+		var got []string
+		for _, f := range res.Findings {
+			if f.MetaKey == "_application_passwords" {
+				got = append(got, fmt.Sprintf("%s %s %s %s", cmp.Or(f.Path, "the key"), f.Category, f.Severity, f.Mask))
+			}
+		}
+		slices.Sort(got)
+		if want := []string{"[].password password_hash high staging_password", "the key password_hash high delete"}; !slices.Equal(got, want) {
+			t.Errorf("%s: findings %q, want %q", name, got, want)
+		}
+	}
 }

@@ -30,6 +30,9 @@ type CompareOptions struct {
 	Starting func(tables int, rowsEstimate int64)
 	// Progress reports the table being read and the rows read so far.
 	Progress func(done, total int, table string, rows int64)
+	// SchemaRetry says how the schema is read again when the server's time
+	// limit stops a read.
+	SchemaRetry introspect.Retry
 }
 
 // target is one column or key on staging, with its kinds.
@@ -68,7 +71,7 @@ func Compare(ctx context.Context, sess *dbconn.Session, f *File, key Key, opts C
 	if err := f.CheckKey(key); err != nil {
 		return nil, err
 	}
-	schema, err := introspect.Load(ctx, sess.DB, sess.Database)
+	schema, err := introspect.LoadWith(ctx, sess.DB, sess.Database, opts.SchemaRetry)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +158,7 @@ func Compare(ctx context.Context, sess *dbconn.Session, f *File, key Key, opts C
 		fillOdds(c)
 		c.Line = report.LeakLine(*c)
 	}
-	applyExcept(res, opts.FailExcept)
+	applyExcept(res, opts.FailExcept, false)
 	res.Allowed = model.LeakAllowed{Domains: domains, Addresses: addresses, ValuesSkipped: f.ValuesSkipped + ex.skipped}
 	summarize(res, time.Since(start))
 	return res, nil
@@ -371,10 +374,11 @@ func countFound(s *subject) int {
 
 // applyExcept marks what --fail-except covers, and warns of a value that
 // covers nothing, by its position: a value may be a secret typed in the wrong
-// place.
-func applyExcept(res *model.LeakResult, except []string) {
+// place. In a check of a dump, model.RestOfDump covers what that dump may lack,
+// so it is no mistake when the dump is whole.
+func applyExcept(res *model.LeakResult, except []string, dump bool) {
 	for i, e := range except {
-		used := false
+		used := dump && model.LeakExcept(e, model.RestOfDump)
 		for j := range res.Columns {
 			if model.LeakExcept(e, res.Columns[j].Location()) {
 				res.Columns[j].Excepted = true

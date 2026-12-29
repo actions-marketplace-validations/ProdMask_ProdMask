@@ -87,16 +87,26 @@ Each rule in `tables`, `rules` and `rows` names one of these:
 | `redact` | generated text of about the same length |
 | `fake_email`, `fake_phone`, `fake_name`, `fake_first_name`, `fake_last_name`, `fake_username` | a generated value of that kind |
 | `fake_street`, `fake_postcode`, `fake_city`, `fake_company` | a generated address part or company name |
-| `fake_iban`, `fake_ip`, `fake_user_agent`, `fake_date` | a generated IBAN, IP address, browser user agent, or a date moved by up to a year (one that reads either way, such as 05/06/1990, moves by whole years) |
+| `fake_iban`, `fake_ip`, `fake_user_agent`, `fake_date` | a generated IBAN, IP address, browser user agent, or a date moved by up to a year (one that reads either way, such as 05/06/1990, moves by whole years); a time of day other than midnight is replaced too |
 | `test_card` | a card number payment providers publish for testing; in a unique column, a valid number that starts as one does |
 | `fake_number` | a generated number of the original's shape, within the column's range, for a number column (see below) |
-| `staging_password` | the staging password, hashed the way the original was |
+| `staging_password` | the staging password, hashed the way the original was. Not for a column of a unique index (see [Unique values](#unique-values)) |
 
 Pro also reads `keep_if_integer`, `keep_if_decimal`, `keep_if_date`, `keep_if_boolean` and `keep_if_uuid`: the value is kept when it has that shape, checked value by value, and gets its row's default otherwise.
 
 Generated values fit the column. Emails use the reserved domain `example.com`. Phones keep their layout and use fiction ranges where they can: 07700 900xxx for UK mobiles and 555-01xx for North American numbers. Other phone numbers, and those in unique columns, are random numbers that look real. A phone or card column's value keeps only its number's layout: any text beside the number is dropped. IP addresses come from the ranges reserved for documentation, and for unique columns from 198.18.0.0/15, which is reserved for benchmarking and never routed. An INT UNSIGNED or BIGINT column that holds IPv4 addresses as numbers, as `INET_ATON` writes them, gets numbers too. Where a generated value can't fit its column, such as an email in a column of one character, the starter config writes `hash` instead, with a comment that says why.
 
+A card's security code, such as `cvv` or `card_verification_code`, gets `null`, since nobody may store one after the payment. The card's last four digits, expiry date and type get `keep`.
+
 A number column takes only numbers. Where the data's own fake isn't one, such as a postcode stored as an `INT`, or an account number or an IMEI stored as a `BIGINT`, the starter config writes `fake_number`, with a comment that says why. Pro does the same for the rules it chooses itself: a fake that can't fit its column becomes `fake_number` in a number column, `hash` in a text or binary one, and `null` in the others, and the lock says so. A rule you write that can't fit is your own: `prodmask plan` names the column and the line until you change it.
+
+Number columns joined by a foreign key, declared or confirmed by the values, get one rule, so that their rows still match in the copy: the best finding any of them has goes on all of them, unless its rule empties the column, as a birth date's does. The report's reasons say which column a finding came from; the starter config's comment doesn't. If you change the rule of one, such as to `keep`, change the others too. Where the column the others point at is an `AUTO_INCREMENT` key, the numbers are references, and a finding on them is written commented out. So they are where it's only named an ID, as `accounts.id` is, unless the values fit the finding or its name is a national ID's, such as `cpf`. Columns of two number types, such as an `INT` and a `BIGINT`, can only be joined by their values, and their rows may not match in the copy. A foreign key of two or more columns joins its number columns pair by pair. The scan gives no such rule to a link that depends on a type column, or to one that's only likely: there, write the same mask at both ends yourself. Where the type column names more than one table, put that mask in a `rows:` rule for the rows of the one type, since the others hold IDs.
+
+Text columns joined by a declared foreign key get one rule too, and so do binary ones, unless the hashes they'd hold would differ, as in 32 and 64 bytes: then each column keeps its own rule. Where the starter config would write two, or one that the column at the other end can't take, each end that has a finding gets `hash`, which keeps equal values equal. An API key in a primary key is the usual case: a primary key can't be emptied, so it gets `hash`, and the column that points at it would get `null`. A city that points at a unique column is another, since `fake_city` makes too few different values for it. Where that changes a line's rule, its comment names the column at the other end. An end with no finding gets no line, and Pro gives it the rule of the end that has one. `keep`, as for a country code, is the exception: the starter config writes it at every end, so a lookup table keeps the codes its rows are found by. The scan doesn't do this for a foreign key of two or more columns, for a link that depends on a type column, or for one that only the values suggest.
+
+A column is found by its name or by its values. The names the scan knows are English, with a few words of other languages for some kinds of data, such as some countries' own names for their national IDs. Under a name it doesn't know, a column is found only where the values show what it holds: email addresses, phone numbers written with a leading `+`, with brackets or in at least three groups (`210 555 0101`), IBANs, card numbers, keys, tokens and password hashes of a known format, IP addresses and a few other kinds with a form of their own. People's names, street addresses, dates of birth and plain numbers, such as a phone number or an ID written as digits only, aren't found there.
+
+A number that is a table's primary key, such as `msisdn`, is found by its name only, since ordinary IDs can read as card numbers; values that don't fit the name still lower the finding. One the server fills (`AUTO_INCREMENT`) isn't judged. National IDs and phone numbers stored as numbers are found under names that say so, such as `ssn`, `cpf` or `phone`, where the values fit. Names that usually hold a reference or a flag there aren't, such as `tax_id`, or `mobile` in an `INT`.
 
 ## tables
 
@@ -111,7 +121,21 @@ The starter config writes one entry per table that needs a rule:
   - `rows:` masks for some rows only, each with a `where` condition;
   - `name:` a rule for the key's own name, when the name holds personal data.
 
-Weak matches are written commented out, and so are suggestions such as emptying a table that looks like a cache.
+In a key/value table each key's rule decides its value. A rule for the value column itself, such as `meta_value` under `columns:` or the pattern `wp_usermeta.meta_value`, decides nothing there, and neither does one for the key column. Write the rule for the keys under `rules:`: `wp_usermeta[billing_phone]` for one, `wp_usermeta[*]` for every key the scan shows.
+
+A `rows:` rule replaces the mask above it in the rows its condition matches:
+
+```yaml
+tables:
+  wp_comments:
+    columns:
+      comment_author_IP:
+        mask: fake_ip
+        rows:
+          - { where: "comment_approved = 'spam'", mask: empty }
+```
+
+Weak matches are written commented out, and so are suggestions such as emptying a table that looks like a cache. So is the rule for a secret found by its format alone, such as a map's key in one page or a webhook in one setting, unless a foreign key joins its column to one that has a rule: one such value is enough for the finding, and `null` would empty every other row's too. Pro clears the secret itself and keeps the rest.
 
 Pro adds two keys under a table:
 
@@ -129,19 +153,20 @@ Pro adds two keys under a table:
 
 ### Keys the scan doesn't show
 
-A key name can itself be personal data. The scan hides a key that's shaped like data: an email address, an IP address, a UUID, a hash, a long token, a number of four digits or more, or any character but letters, digits, spaces and `_.:/-`. In a key/value table such a key shows as `(key hidden)`, and the starter config gets a comment saying what such keys hold, but no rule, since it can't name them without printing them. Inside a stored value it shows as `*`, or as `[]` for a number, the forms a rule's path uses for such keys. Where only part of a key looks like data, that part shows as `*`, as in `um_email_as_username_*`. You can still write a rule for a key you know by its exact name: Pro matches it without printing it.
+A key name can itself be personal data. The scan hides a key that's shaped like data: an email address, an IP address, a UUID, a hash, a long token, a number of four digits or more, or any character but the letters a to z, digits, spaces and `_.:/-`. In a key/value table such a key shows as `(key hidden)`, and the starter config gets a comment saying what such keys hold, but no rule, since it can't name them without printing them. Inside a stored value it shows as `*`, or as `[]` for a number, the forms a rule's path uses for such keys. Where only part of a key looks like data, that part shows as `*`, as in `um_email_as_username_*`. You can still write a rule for a key you know by its exact name: Pro matches it without printing it. A pattern with a `*` passes by a key that shows as `(key hidden)`, whatever its rule: `wp_options[acme_lead_*]` doesn't reach a key `acme_lead_müller`.
 
-Inside a stored value, keys can also hide by their siblings. Where two or more keys at one level each hold a finding at the same field, as in a map keyed by logins, `{"jsmith": {"email": …}, "adoe": {"email": …}}`, the keys read as records about people and show as `(key hidden)`, as in `(key hidden).email`. A key at that level whose own value holds a finding hides too. The scan decides over a column's sampled rows together, so a map with one login per row hides as well. A key that reads as a label counts toward its level but keeps its name: every word of it is a field word, such as `email`, `address` or `billing`, a word for a part of a record, such as `home`, `work`, `sender` or `recipient`, or a number, with at least one word from those lists, as in `billing_address_2` or `reply_to`. Where keys hide, the scan keeps one finding per path and kind of data, the strongest, and its reasons say how many keys it stands for at the outermost level that hides them, so a column can have fewer findings. No rule can name a key hidden this way, unlike `*`: the starter config writes a note in place of the rules, saying how many paths it found and what they hold, and `prodmask mcp` replaces such keys in the rows it returns. Where a finding's path runs through such keys and the value there is a number, the mcp withholds the whole value, since a token can't replace a number. In a key/value table, such as `wp_options`, the mcp follows only the path of the strongest finding for a row's key: a value elsewhere in that row takes a token only where its key's name or its text reads as personal data, so a number there can show. The mcp knows where keys hide from the scan's findings, at most 25 a column, or a key in a key/value table, where it also reads the values it returns under each key. A level that only findings past those 25 would show keeps its keys in the mcp's rows, as does a column a query renames or computes, such as `JSON_EXTRACT(doc, '$') AS x`, or reads through a view.
+Inside a stored value, keys can also hide by their siblings. Where two or more keys at one level each hold a finding at the same field, as in a map keyed by logins, `{"jsmith": {"email": …}, "adoe": {"email": …}}`, the keys read as records about people and show as `(key hidden)`, as in `(key hidden).email`. A key shaped like data counts as one of the two, though it already shows as `*`, or with one as in `user_*`: beside an email address, a name with a space or `user_10234`, the login `jsmith` hides. A whole number doesn't count, since the items of a list read the same. A key at that level whose own value holds a finding hides too. The scan decides over a column's sampled rows together, so a map with one login per row hides as well. A key that reads as a label counts toward its level but keeps its name: every word of it is a field word, such as `email`, `address` or `billing`, a word for a part of a record, such as `home`, `work`, `sender` or `recipient`, or a number, with at least one word from those lists, as in `billing_address_2` or `reply_to`. Where keys hide, the scan keeps one finding per path and kind of data, the strongest, and its reasons say how many keys it stands for at the outermost level that hides them, so a column can have fewer findings. No rule can name a key hidden this way, unlike `*`: the starter config writes a note in place of the rules, saying how many paths it found and what they hold, and `prodmask mcp` replaces such keys in the rows it returns. For that it goes by every finding inside a column's values, or a key's in a key/value table, where a report lists at most 25. A view isn't sampled, so there it goes by the rows it returns.
 
 The rules work by shape and by siblings, so a key can name a person and still be shown. A key that reads as a word, or in a key/value table as words with spaces, is shown as stored, and so is an IP address after a dot or one that reads like a version number, as in `rl.203.0.113.5` or `1.2.3.4`. Inside a stored value, these keys still show:
 
 - a lone record, `{"jsmith": {"email": …}}`, when no other key at its level holds a finding at the same field in any sampled row;
+- a login beside numbers only, as in `{"jsmith": {"email": …}, "0": {"email": …}}`;
 - keys whose findings sit at different fields, as in `{"jsmith": {"email": …}, "adoe": {"phone": …}}`;
 - a map of plain values, `{"jsmith": "j@example.com", "adoe": "a@example.com"}`;
 - logins mapped to lists, `{"jsmith": ["j@example.com"], "adoe": ["a@example.com"]}`;
 - a login made only of label words and numbers, such as `admin`, `user2` or `new_user`, which reads as a label.
 
-A key/value table keyed by full names shows them too. So a report can hold a customer's handle or name: read it for such keys before you share it. The other way round, labels can hide by mistake: a pair of labels the lists don't name, such as `left` and `right`, labels in another language, and one unlisted label beside a listed one, such as `store` beside `billing`.
+A key/value table keyed by full names shows them too. So a report can hold a customer's handle or name: read it for such keys before you share it. The other way round, labels can hide by mistake: a pair of labels the lists don't name, such as `left` and `right`, labels in another language, one unlisted label beside a listed one, such as `store` beside `billing`, or beside keys shaped like data, such as `defaults` beside hashes.
 
 Pro doesn't print keys hidden by their shape either. In customer rows it replaces their names with keyed hashes and gives their values its default for customer data. In published content and settings, their values are kept, with the customer details Pro finds in them replaced. Under keys hidden by their siblings, Pro gives values the same defaults, since the starter config has no rule for them.
 
@@ -156,7 +181,7 @@ Pro gives every row a class, and the class decides what the copy does with value
 | config | as content |
 | transient | the copy has no rows |
 
-Numbers, dates, enums and key columns are kept in every class, unless a rule says otherwise.
+Numbers, dates, enums and key columns are kept in every class, unless a rule says otherwise. So a phone number stored as a number, or a date of birth, stays as it is unless a rule names the column or the scan finds it by its column's name, and the scan knows column names mostly in English.
 
 **WordPress** comes with its classes:
 
@@ -172,6 +197,23 @@ Numbers, dates, enums and key columns are kept in every class, unless a rule say
   5. everything else is customer data: orders, drafts, private posts, privacy requests, form entries and every post type no rule names;
 - `postmeta` rows take their post's class.
 
+**WooCommerce**, **Magento 2** and **Laravel** come with their classes too:
+
+- WooCommerce, beside WordPress's own tables:
+  - orders, with their addresses, items and lookups, customers, download permissions, the download log, stock notifications and scheduled actions are customer data;
+  - product and category lookups, product attributes and download directories are content;
+  - tax rates, shipping zones, webhooks and admin notes are settings, with the webhooks' secrets and delivery URLs cleared;
+  - sessions, REST API keys, saved payment methods, reserved stock, rate limits and the other logs are transient.
+- Magento 2:
+  - customers, their addresses, quotes, orders, invoices, shipments, credit memos, reviews, newsletter subscribers and admin accounts are customer data;
+  - products, categories, stock, CMS pages and blocks, URL rewrites, email and newsletter templates, checkout agreements and variables are content;
+  - configuration, stores, attributes, customer groups, order statuses, taxes, cart price rules, themes and layouts are settings;
+  - sessions, tokens, visitor and report logs, caches, queue messages and cron jobs are transient.
+- Laravel:
+  - `users`, `notifications` and Cashier's subscriptions are customer data;
+  - `migrations`, `roles`, `permissions` and Passport's clients are settings, with the clients' secrets cleared;
+  - sessions, password resets, API tokens, queue jobs, the cache, and Telescope's and Pulse's records are transient.
+
 Any other table is customer data. `prodmask plan` lists the tables and post types that fell to customer data, with row counts, so you can see what to change.
 
 `classes:` sets a class for a table, or row rules for it, which come before the preset's:
@@ -183,9 +225,11 @@ classes:
     - { where: "post_type = 'event' AND post_status = 'publish'", class: content }
 ```
 
+Row rules replace the class Pro gives a whole table: the rows none of them matches are customer data. To keep the other rows of a content table as content, add a rule that matches them.
+
 ### Published content
 
-Content is copied as the live site shows it. Customer details found in it, such as a customer's name quoted on a testimonials page, an email address or a phone number, get generated values that link to nothing else in the copy. Every email address, IBAN, card number, IP address and phone number in a phone's layout found there is replaced, the site's own included, since a copy can't tell them apart.
+Content is copied as the live site shows it. Customer details found in it, such as a customer's name quoted on a testimonials page, an email address or a phone number, get generated values that link to nothing else in the copy. Every email address, IBAN, card number, IP address and phone number in a phone's layout found there is replaced, the site's own included, since a copy can't tell them apart. A card number, or a phone number without `+` or brackets, isn't read as one where a letter or an underscore touches it, as in `pay_4111111111111111`, since many order and payment IDs look like one by chance; a customer's own phone is found there too.
 
 The starter config's `tables:` rules were written from findings, not for published pages. So in content and settings rows:
 
@@ -277,7 +321,7 @@ keep: [ "wp_options[my_theme_layout]" ]
 public: [ "wp_my_reviews.author_name" ]
 ```
 
-- `rules:` gives a mask to every column, key or path a pattern matches.
+- `rules:` gives a mask to every column, key or path a pattern matches. Two cases to know: a key of a key/value table that shows as `(key hidden)` takes only a rule that names it exactly ([Keys the scan doesn't show](#keys-the-scan-doesnt-show)), and the key column and the value column of a key/value table take none, since each key's rule decides there ([tables](#tables)). A rule for a path covers a text or a number at exactly that path, not what lies below it. Only a path of eight parts, where the scan's paths end, covers all that lies below it. A rule for the whole column or key covers everything in it.
 - `keep:` keeps values as they are. Kept text is still checked for secrets and for the customer details Pro looks for. A secret, a password hash, a payment token or session data is never kept in customer rows, whatever a rule says.
 - `public:` marks values the live site shows, which get generated values that link to nothing else.
 
@@ -353,7 +397,7 @@ Pro only; the scan doesn't write it. It makes `prodmask copy` write an evidence 
 
 Generated values stay unique where the column has a unique index, and where an application keeps values unique without one, such as WordPress's logins, emails and nicenames. Values compare ignoring case and accents, as the common collations do. Where a collation equates more, such as `general_ci` with `ß` and `s`, a generated value could still meet a kept one: under an index the copy then stops with an error naming the column; without an index, such as the application-level uniques, it would pass unnoticed. Both are rare, since generated unique values end in random characters.
 
-A unique column can't hold the same value in every row, so `null` in a NOT NULL one, and `empty` in any, would make the copy fail on its second row. Where the column holds text or bytes, the starter config writes `hash` instead, with a comment that says why, as for Laravel's API tokens and Cashier's Stripe IDs. Pro does the same for the rules it chooses itself, and the lock says so. A `null` or `empty` you write for such a column is your own: Pro won't copy with it, and `prodmask plan` names the column and the line, until you give it a rule that keeps the values apart, such as `hash`. With `mode: stable`, a value hashes the same way in every copy, so someone who holds the key could check a guess against it; `mode: per_run` avoids that.
+A unique column can't hold the same value in every row, so `null` in a NOT NULL one, and `empty` or `staging_password` in any, would make the copy fail on its second row. Where the column holds text or bytes, the starter config writes `hash` instead, with a comment that says why, as for Laravel's API tokens, Cashier's Stripe IDs, and Matomo's API tokens, which are in a column named `password`. The staging password doesn't log in there. Pro does the same for a `null` or an `empty` it chooses itself, and the lock says so. A `null`, `empty` or `staging_password` you write for such a column is your own: Pro won't copy with it, and `prodmask plan` names the column and the line, until you give it a rule that keeps the values apart, such as `hash`. With `mode: stable`, a value hashes the same way in every copy, so someone who holds the key could check a guess against it; `mode: per_run` avoids that.
 
 A generated value can also have too few different values for a unique column, as a fake city has. There too the starter config writes `hash`, with a comment that says why. In a unique column of 3 characters or bytes or fewer, counted within its index's prefix, neither a hash nor most fakes can keep the values apart, so where the starter config's rule would be one of those, it writes the line commented out and leaves the rule to Pro. Uncommented, that line would stop `prodmask plan` at it, so leave it commented.
 

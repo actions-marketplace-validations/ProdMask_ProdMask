@@ -4,6 +4,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -178,6 +179,11 @@ type Finding struct {
 	// keeps its values apart: the starter config writes its line commented
 	// out, and prodmask Pro chooses the rule. It isn't in the JSON report.
 	ProChooses bool `json:"-"`
+	// Joined marks the finding that decides the mask of a column which a
+	// foreign key joins to one whose line in the starter config is live. Then
+	// its own line is live too: a rule at one end alone leaves no row of one
+	// matching a row of the other. It isn't in the JSON report.
+	Joined bool `json:"-"`
 }
 
 // RowMask suggests a different mask for some rows of a column, such as the
@@ -454,8 +460,9 @@ type TableSummary struct {
 	PossibleAction       string `json:"possible_action,omitempty"`
 	PossibleActionReason string `json:"possible_action_reason,omitempty"`
 	Error                string `json:"error,omitempty"`
-	// ReadFailed says a statement reading this key/value table's keys failed,
-	// so some keys may have gone unjudged. The warnings say which statement.
+	// ReadFailed says a statement reading this key/value table's keys failed, or
+	// wasn't sent for lack of an index, so some keys may have gone unjudged. The
+	// warnings say which.
 	ReadFailed bool `json:"read_failed,omitempty"`
 }
 
@@ -502,8 +509,52 @@ type Result struct {
 	SideEffects   []SideEffect   `json:"side_effects"`
 	Relationships []Relationship `json:"relationships"`
 	Warnings      []string       `json:"warnings"`
+	// Unfinished lists what the scan couldn't read, for a gate to judge by what
+	// it could hide. It holds no names: Warnings has them.
+	Unfinished []Unfinished `json:"unfinished,omitempty"`
 	// Dump is set when the scan read a dump file, not a database.
 	Dump *DumpInfo `json:"dump,omitempty"`
+}
+
+// The kinds of read a scan can leave unfinished.
+const (
+	UnfinishedTable = "table"
+	UnfinishedRead  = "platform read"
+)
+
+// OtherShops is what a scan leaves out when a database holds several Magento
+// shops, since the checks made for Magento cover one. scan's --fail-except
+// accepts these words.
+const OtherShops = "other Magento shops"
+
+// Unfinished is one table or platform read that a scan couldn't finish.
+type Unfinished struct {
+	What string `json:"what"` // UnfinishedTable, UnfinishedRead, RestOfDatabase or OtherShops
+	// CouldHide is the highest severity of what the read could have found. A
+	// table can hold anything, so it is critical for one.
+	CouldHide Severity `json:"could_hide"`
+	Why       string   `json:"why"` // from a closed list, such as "timed out"
+}
+
+// Why something was left unread, where no statement failed.
+const (
+	NoIndex = "no index"      // it would have read a whole big table
+	NoRight = "no right"      // the login's
+	TooMany = "too many rows" // more than one read takes
+	OneShop = "only one is checked"
+)
+
+// PartOfDatabase says why a scan may not have seen all of the database, or
+// nothing when it did, and whether the login was denied it.
+func PartOfDatabase(unfinished []Unfinished) (why string, denied bool) {
+	i := slices.IndexFunc(unfinished, func(u Unfinished) bool { return u.What == RestOfDatabase })
+	switch {
+	case i < 0:
+		return "", false
+	case unfinished[i].Why == NoRight:
+		return "the login isn't allowed to read the whole database", true
+	}
+	return "couldn't ask whether the login is allowed to read the whole database (" + unfinished[i].Why + ")", false
 }
 
 // DumpInfo describes the dump file a scan read. It holds counts, kinds and
@@ -542,6 +593,9 @@ type DumpInfo struct {
 	// aren't judged: CREATE and ALTER USER, GRANT ... IDENTIFIED BY and SET
 	// PASSWORD.
 	Users int `json:"user_statements"`
+	// CutShort says that the dump looks cut short: an inference from how the
+	// file ends, never a certainty.
+	CutShort bool `json:"cut_short,omitempty"`
 }
 
 // DumpBodies counts the bodies of a dump file that aren't judged, each view

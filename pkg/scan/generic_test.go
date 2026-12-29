@@ -1,13 +1,16 @@
 package scan
 
 import (
+	"context"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
 
 	"github.com/ProdMask/ProdMask/pkg/detect"
+	"github.com/ProdMask/ProdMask/pkg/fixture"
 	"github.com/ProdMask/ProdMask/pkg/model"
 	"github.com/ProdMask/ProdMask/pkg/preset"
 	"github.com/ProdMask/ProdMask/pkg/sample"
@@ -26,6 +29,16 @@ func TestGenericMetaShapes(t *testing.T) {
 	}{
 		{"param and value in a settings table", "setting", []*model.Column{col("id", "int"), col("param", "varchar"), col("value", "text")},
 			"param", false, false},
+		{"a name in lower case", "gibbonsetting", []*model.Column{col("scope", "varchar"), col("name", "varchar"), col("value", "text")},
+			"name", false, true},
+		{"another", "app_siteconfig_2", []*model.Column{col("path", "varchar"), col("value", "text")}, "path", false, true},
+		{"people's stock options", "stockoptions", []*model.Column{col("name", "varchar"), col("value", "text")}, "name", false, true},
+		{"options that end as adoptions do", "uploadoptions", []*model.Column{col("name", "varchar"), col("value", "text")}, "name", false, true},
+		{"the same after lead", "leadoptions", []*model.Column{col("name", "varchar"), col("value", "text")}, "name", false, true},
+		{"the same after thread", "threadoptions", []*model.Column{col("name", "varchar"), col("value", "text")}, "name", false, true},
+		{"adoptions", "adoptions", []*model.Column{col("name", "varchar"), col("value", "text")}, "", false, false},
+		{"adoptions of a rescue", "rescueadoptions", []*model.Column{col("name", "varchar"), col("value", "text")}, "", false, false},
+		{"pets' names", "petadoptions", []*model.Column{col("name", "varchar"), col("value", "text")}, "", false, false},
 		{"param and value elsewhere", "orders", []*model.Column{col("param", "varchar"), col("value", "text")}, "", false, false},
 		{"setting_name", "settings", []*model.Column{col("setting_name", "varchar"), col("setting_value", "text")},
 			"setting_name", false, true},
@@ -126,13 +139,16 @@ func TestDemotedKeyFinding(t *testing.T) {
 // about failed or timed-out statements, and only those.
 func TestKVFailures(t *testing.T) {
 	kv := newKVRead()
-	kv.fail("could not read kv whole (statement timed out)")
+	kv.fail("could not read kv whole (timed out)", context.DeadlineExceeded)
 	kv.warn("kv has more than 200000 keys; the first 200000 by name were listed, and the keys presets know were probed")
-	kv.fail("stopped reading the keys of kv (statement timed out); the rest are judged by name")
+	kv.fail("stopped reading the keys of kv (cancelled); the rest are judged by name", context.Canceled)
 	kv.warn("the keys of kv were sampled, not listed (listing was turned off): only the keys in 30 sampled rows and those presets know were checked")
 	got := kv.failures()
 	if len(got) != 2 || !strings.HasPrefix(got[0], "could not") || !strings.HasPrefix(got[1], "stopped") || len(kv.warnings) != 4 {
 		t.Errorf("got %q of %d warnings", got, len(kv.warnings))
+	}
+	if kv.stopped != "timed out" {
+		t.Errorf("the first one failed because it %q", kv.stopped)
 	}
 }
 
@@ -324,5 +340,112 @@ func TestWeakenDeviceReferences(t *testing.T) {
 	weakenDeviceReferences(res, machines("hwid"))
 	if res.Findings[0].Confidence != model.ConfidenceHigh {
 		t.Errorf("joined to hwid: got %+v", res.Findings[0])
+	}
+}
+
+// TestAllPaths: a report lists 25 flagged paths of a value, and JudgeTable
+// gives them all, for a plain column, a key/value table's key and a row's
+// own subject.
+func TestAllPaths(t *testing.T) {
+	things := strings.Fields("apple banana grape lemon mango melon orange papaya peach pear plum quince hammer chisel drill saw wrench pliers " +
+		"ladder bucket shovel rake hoe axe anvil bolt screw nail hinge lock door window table chair bench shelf lamp sofa desk stool")
+	var parts []string
+	for i, thing := range things {
+		parts = append(parts, fmt.Sprintf(`"%s_password":"Winter-%d"`, thing, 2000+i))
+	}
+	value := sql.NullString{String: "{" + strings.Join(parts, ",") + "}", Valid: true}
+	tbl := &model.Table{Name: "options", PrimaryKey: []string{"option_id"}, Columns: []*model.Column{
+		col("option_id", "bigint"), col("option_name", "varchar"), col("option_value", "longtext")}}
+	meta := &preset.MetaTable{Key: "option_name", Value: "option_value"}
+	row := []sql.NullString{{String: "1", Valid: true}, {String: "sites", Valid: true}, value}
+	paths := func(fs []model.Finding) int {
+		n := 0
+		for _, f := range fs {
+			if f.Path != "" {
+				n++
+			}
+		}
+		return n
+	}
+	for _, all := range []bool{false, true} {
+		want := 25
+		if all {
+			want = len(things)
+		}
+		s := &sample.Sample{Columns: tbl.Columns, Hex: make([]bool, 3), Rows: [][]sql.NullString{row}}
+		if got := paths(analyzeColumns(tbl, s, &preset.Result{}, nil, all)); got != want {
+			t.Errorf("a plain column, all %v: %d paths, want %d", all, got, want)
+		}
+		kv := newKVRead()
+		kv.wholeRows([]sample.KV{{Key: "sites", PK: "1", Value: value.String}}, 20)
+		kv.allPaths = all
+		if fs, _ := analyzeKV(tbl, s, meta, kv); paths(fs) != want {
+			t.Errorf("a key's values, all %v: %d paths, want %d", all, paths(fs), want)
+		}
+	}
+}
+
+// TestLaravelCache: the framework's cache table is judged by its columns,
+// as its preset says, and a table of the same shape without one by its keys.
+func TestLaravelCache(t *testing.T) {
+	cache := &model.Table{Name: "cache", Type: "BASE TABLE", PrimaryKey: []string{"key"}, Columns: []*model.Column{
+		col("key", "varchar"), col("value", "mediumtext"), col("expiration", "int")}}
+	pr := preset.DetectOffline(&model.Schema{Tables: []*model.Table{cache, {Name: "migrations", Type: "BASE TABLE", Columns: []*model.Column{
+		col("id", "int"), col("migration", "varchar"), col("batch", "int")}}}}, "auto", preset.Offline{})
+	if len(pr.Platforms) != 1 || pr.Platforms[0].Name != "laravel" {
+		t.Fatalf("platforms: %+v", pr.Platforms)
+	}
+	if m := KeyValueTable(cache, pr); m != nil {
+		t.Errorf("Laravel's cache is a key/value table: %+v", m)
+	}
+	fs := analyzeColumns(cache, nil, pr, nil, false)
+	if len(fs) != 1 || fs[0].Column != "value" || fs[0].Category != model.CatSessionData {
+		t.Errorf("Laravel's cache: %+v", fs)
+	}
+	if m := KeyValueTable(cache, &preset.Result{}); m == nil || m.Key != "key" {
+		t.Errorf("a cache table without the preset: %+v", m)
+	}
+}
+
+// TestNumberKeysByName: an integer primary key is found by its name, where that
+// asks for another number, but not by values alone, since IDs read as card
+// numbers by chance; and an AUTO_INCREMENT key never.
+func TestNumberKeysByName(t *testing.T) {
+	card := fixture.Samples(3, 1)["card"][0]
+	for _, c := range []struct {
+		key, extra string
+		value      string
+		want       string
+	}{
+		{"msisdn", "", "306900000101", "phone fake_phone"},
+		{"account_number", "", "10023004", "bank_account fake_number"},
+		{"card_number", "", card, "card_number test_card"},
+		{"ip", "", "3232235777", "ip_address fake_ip"},
+		{"msisdn", "auto_increment", "306900000101", ""},
+		{"id", "", card, ""},
+		{"order_id", "", card, ""},
+		{"reference", "", card, ""},
+		{"birth_date", "", "19850314", ""}, // a table of dates
+		{"birth_year", "", "1985", ""},
+	} {
+		key := col(c.key, "bigint")
+		key.Extra = c.extra
+		table := &model.Table{Name: "subscribers", Columns: []*model.Column{key, col("plan", "varchar")}, PrimaryKey: []string{c.key}}
+		s := &sample.Sample{Columns: table.Columns, Hex: []bool{false, false}}
+		for range 5 {
+			s.Rows = append(s.Rows, []sql.NullString{{String: c.value, Valid: true}, {String: "basic", Valid: true}})
+		}
+		got := ""
+		for _, f := range analyzeColumns(table, s, preset.Detect(context.Background(), nil, &model.Schema{}, "none", 0), nil, false) {
+			if f.Column == c.key && f.Confidence > model.ConfidenceLow {
+				got += string(f.Category) + " " + f.Mask
+				if !strings.Contains(f.Note, sameNumbers) {
+					t.Errorf("a key named %s: the note is %q", c.key, f.Note)
+				}
+			}
+		}
+		if got != c.want {
+			t.Errorf("a key named %s (%s) holding %d-digit numbers: found %q, want %q", c.key, c.extra, len(c.value), got, c.want)
+		}
 	}
 }

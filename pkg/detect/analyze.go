@@ -48,6 +48,9 @@ type Subject struct {
 	// Labels marks a key of a translation table: it names a UI string, not
 	// a field, so only its values are judged.
 	Labels bool
+	// AllPaths asks for a finding on every flagged path inside the values, not
+	// only the first maxPathFindings that a report lists.
+	AllPaths bool
 }
 
 // maxPathFindings caps the findings reported for paths inside one column.
@@ -76,22 +79,28 @@ func Analyze(sub Subject, p *Profile) []model.Finding {
 		nm = &NameMatch{Category: hint.Category, Severity: hint.Severity, Note: hint.Note}
 		source = hint.Source
 	case !sub.Labels:
-		nm = MatchName(tokens, sub.Context, tc)
+		nm = matchOrPass(tokens, sub.Context, tc, tc, p)
 	}
 	base := model.Finding{Table: sub.Table, Column: sub.Column, MetaKey: sub.MetaKey,
 		Keys: sub.Keys, KeysPartial: sub.KeysPartial, Where: sub.Where}
 	dt := strings.ToLower(sub.DataType)
 	st := state{sampled: sub.Sampled, setting: sub.Setting, skipped: sub.Skipped, table: sub.Context, tc: tc,
-		ints: dt == "int" || dt == "integer" || dt == "bigint"}
+		ints: dt == "int" || dt == "integer" || dt == "bigint", tiny: dt == "tinyint"}
 	out := judge(base, nm, source, tokens, p, st, hint)
 	if p != nil && len(p.Paths) > 0 {
 		paths := judgePaths(base, sub.Context, Tokens(sub.Name), p)
+		if len(paths) > maxPathFindings && !sub.AllPaths {
+			paths = paths[:maxPathFindings]
+		}
 		// When the values are mostly JSON or serialized data, the paths
-		// say more than the column name; keep only what a preset knows.
+		// say more than the column name; keep only what a preset knows, and
+		// a secret's name: under credentials the whole document is one, and
+		// a password found inside says nothing of the pin or the key beside
+		// it.
 		if len(paths) > 0 && hint == nil && p.Structured*2 >= p.NonEmpty {
 			kept := out[:0]
 			for _, f := range out {
-				if f.Source != "name" {
+				if f.Source != "name" || f.Category == model.CatSecret {
 					kept = append(kept, f)
 				}
 			}
@@ -166,6 +175,7 @@ type state struct {
 	// ints marks an INT or BIGINT column, which can hold an IPv4 address
 	// as its 32-bit number.
 	ints bool
+	tiny bool // a TINYINT, whose numbers end at 255
 }
 
 // Categories judged by name alone that numbers or code identifiers cannot be.
@@ -258,6 +268,10 @@ var oneValue = map[model.Category]bool{model.CatEmail: true, model.CatPasswordHa
 // flagOK lists the categories whose values may legitimately be on/off flags.
 var flagOK = map[model.Category]bool{model.CatGender: true, model.CatCountry: true, model.CatRegion: true, model.CatCardMeta: true}
 
+// placeOrGender lists the categories a copy keeps as they are because a value is
+// one of a few names, so a column with other text in it isn't one of them.
+var placeOrGender = map[model.Category]bool{model.CatCountry: true, model.CatRegion: true, model.CatGender: true}
+
 // needsDigits gives, for categories whose values always contain digits,
 // how many at least one value must hold: an ID or account number, or a
 // birth date or year, has four or more; a postcode may have one (SW1A 1AA).
@@ -272,11 +286,19 @@ func judge(base model.Finding, nm *NameMatch, source string, tokens []string, p 
 	var out []model.Finding
 	named := -1
 
+	if nm != nil && (nm.system || nm.Words == "app pass") && p != nil && ratio(p.Hash, p.NonEmpty) >= 0.5 {
+		// No system is signed in to with a hash: under users.auth_pass it's
+		// a user's own, and under mailboxes.app_pass a mailbox's.
+		nm.Category = model.CatPasswordHash
+	}
 	if nm != nil {
 		f := base
 		f.Category = nm.Category
 		f.Severity = pickSeverity(nm.Severity, nm.Category)
 		f.Mask = maskFor(nm.Category, tokens)
+		if nm.Mask != "" {
+			f.Mask = nm.Mask
+		}
 		if hint != nil && hint.Mask != "" {
 			f.Mask = hint.Mask
 		}
@@ -289,6 +311,14 @@ func judge(base model.Finding, nm *NameMatch, source string, tokens []string, p 
 			f.Reasons = []string{fmt.Sprintf("name contains %q", nm.Words)}
 		} else {
 			f.Reasons = []string{"known field (" + strings.TrimPrefix(source, "preset:") + " preset)"}
+		}
+		// A card's security code has three or four digits: a column under its name
+		// that never holds three holds a check's answers, such as M and N. A number
+		// column drops the zeros a code starts with, so there only flags are answers,
+		// a 1 among them: a cleared column holds zeros. A TINYINT holds no code.
+		if nm.Mask != "" && (st.tiny || p != nil && p.NonEmpty > 0 && p.leafMaxDigits() < 3 &&
+			(st.tc&tInt == 0 || p.Flag == p.NonEmpty && p.Zero < p.NonEmpty)) {
+			f.Severity, f.Mask, f.Note = pickSeverity(0, nm.Category), maskFor(nm.Category, tokens), ""
 		}
 		// A day, month or year of birth on its own, in a number column or
 		// as whole numbers: a fake date wouldn't fit, so the parts are
@@ -386,9 +416,18 @@ func judge(base model.Finding, nm *NameMatch, source string, tokens []string, p 
 				case textual[nm.Category] && ratio(p.Crypto, p.NonEmpty) >= 0.5:
 					f.Confidence = model.ConfidenceLow
 					f.Note = appendNote(f.Note, "sampled values look like cryptocurrency addresses")
+				case placeOrGender[nm.Category] && ratio(p.AddressLike, p.NonEmpty) >= 0.05:
+					f.Confidence = model.ConfidenceLow
+					f.Note = appendNote(f.Note, fmt.Sprintf("%d of %d sampled values are too long for a %s or have a number among their words, as an address has",
+						p.AddressLike, p.NonEmpty, label))
 				case labelLike(nm.Category, p):
 					f.Confidence = model.ConfidenceLow
 					f.Note = appendNote(f.Note, "sampled values look like field names, placeholders or flags")
+				case nm.Category == model.CatNationalID && st.tc&tInt != 0 && p.leafMaxDigits() < 7:
+					// Every ID a number column is found by has eight digits or more,
+					// but for zeros it starts with; an amount or a reference has fewer.
+					f.Confidence = model.ConfidenceLow
+					f.Note = appendNote(f.Note, "sampled values have too few digits for a "+label)
 				case needsDigits[nm.Category] > 0 && !part && p.leafMaxDigits() < needsDigits[nm.Category]:
 					f.Confidence = model.ConfidenceLow
 					f.Note = appendNote(f.Note, "sampled values have too few digits for a "+label)
@@ -738,14 +777,11 @@ func modeSummary(c *SecretCount) string {
 // (ctx), the words of the column or key holding it (field), and the keys
 // above it, so updraft_ftp's settings.*.pass sees ftp. Keys that read as
 // records about people then show as HiddenKey, their findings merged one
-// per shown path and kind of data, before the cap.
+// per shown path and kind of data.
 func judgePaths(base model.Finding, ctx, field []string, p *Profile) []model.Finding {
 	out := pathFindings(base, ctx, field, p)
 	out = showHidden(out, p)
 	SortFindings(out)
-	if len(out) > maxPathFindings {
-		out = out[:maxPathFindings]
-	}
 	return out
 }
 
@@ -770,7 +806,8 @@ func pathFindings(base model.Finding, ctx, field []string, p *Profile) []model.F
 			for _, k := range keys[:last] {
 				near = append(near, Tokens(k)...)
 			}
-			nm = MatchName(tokens, append(append([]string(nil), ctx...), near...), tStr|tJSON)
+			all := append(append([]string(nil), ctx...), near...)
+			nm = matchOrPass(tokens, all, tStr|tJSON, tStr, sub)
 		}
 		b := base
 		b.Path = name

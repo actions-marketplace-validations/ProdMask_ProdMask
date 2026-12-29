@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"html"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -56,7 +57,9 @@ type SpanFinder struct {
 
 // Keep returns the finder with only the spans keep accepts, whichever of
 // Find and FindView FindSpans calls. keep gets the text the finder read,
-// the value or its view's Text, and the span by offsets of that text.
+// the value or its view's Text, and the span by offsets of that text. For an
+// email address with an apostrophe it gets two spans, the whole address's and
+// that of the part after the apostrophe.
 func (f SpanFinder) Keep(keep func(text string, sp Span) bool) SpanFinder {
 	filter := func(text string, spans []Span) []Span {
 		out := spans[:0:0]
@@ -477,11 +480,27 @@ var hashFinders = func() []hashFormat {
 }()
 
 // The bytes that can't come before or after a hash: its alphabet, and the
-// padding of base64 tails.
+// padding of base64 tails. A hash that starts with $ says by its length or its
+// alphabet where it ends, so of those only a letter, a digit or another $ makes
+// it part of something longer.
 var (
 	setHashBefore = charSet("A-Za-z0-9./$")
 	setHashAfter  = charSet("A-Za-z0-9./$+=")
+	setDollarHash = charSet("A-Za-z0-9$")
 )
+
+// hashAlone reports whether the hash s[a:b] isn't a part of something longer. A
+// full stop that ends a sentence never is.
+func hashAlone(s string, a, b int) bool {
+	before, after := &setHashBefore, &setHashAfter
+	if s[a] == '$' {
+		before, after = &setDollarHash, &setDollarHash
+	}
+	if a > 0 && before[s[a-1]] {
+		return false
+	}
+	return b == len(s) || !after[s[b]] || s[b] == '.' && (b+1 == len(s) || !isWordByte(s[b+1]))
+}
 
 func findHashSpans(v *TextView) []Span {
 	s := v.Text
@@ -492,7 +511,7 @@ func findHashSpans(v *TextView) []Span {
 	for _, f := range hashFinders {
 		for _, loc := range f.re.FindAllStringIndex(s, -1) {
 			a, b := loc[0], loc[1]
-			if b-a < 30 || b-a > 512 || a > 0 && setHashBefore[s[a-1]] || b < len(s) && setHashAfter[s[b]] {
+			if b-a < 30 || b-a > 512 || !hashAlone(s, a, b) {
 				continue
 			}
 			out = append(out, Span{Start: a, End: b, Kind: SpanPasswordHash, Detail: f.name})
@@ -510,32 +529,143 @@ func localRune(r rune) bool {
 
 // findEmailSpans finds email addresses, written plainly or with the @
 // percent-encoded as in URLs, except image names such as logo@2x.png. A
-// local part with letters past ASCII, as in müller@, is taken whole.
+// local part with letters past ASCII, as in müller@, is taken whole, and so
+// is one with an apostrophe in it, as in sean.o'brien@.
 func findEmailSpans(v *TextView) []Span {
-	s := v.Text
+	var out []Span
+	for _, e := range readEmails(v.Text) {
+		sp := Span{Start: e.start, End: e.end, Kind: SpanEmail, Detail: e.detail}
+		out = append(out, sp)
+		if e.tail > e.start {
+			// A secret can take what's before the apostrophe, and FindSpans
+			// then drops the whole address, so the rest is a span too.
+			sp.Start = e.tail
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+// emailRead is an email address in a text. tail is where the part after its
+// last apostrophe starts, or start when it has none: what the URL-password
+// finder reads as an address, so an apostrophe never moves a password's end.
+type emailRead struct {
+	start, tail, end int
+	detail           string
+}
+
+func readEmails(s string) []emailRead {
 	if strings.IndexByte(s, '@') < 0 {
 		return nil
 	}
-	var out []Span
-	for _, m := range reEmailIn.FindAllStringSubmatchIndex(s, -1) {
-		if notTLD[strings.ToLower(s[m[2]:m[3]])] {
-			continue
+	var out []emailRead
+	last := 0 // where the address before ends
+	for _, m := range emailsIn(s, -1) {
+		from := 0
+		if last > 0 && s[last] == '_' { // it joins the two, as in a chat's name
+			from = last + 1
 		}
-		start := m[0]
-		for start > 0 {
-			r, n := utf8.DecodeLastRuneInString(s[:start])
-			if !localRune(r) {
-				break
-			}
-			start -= n
-		}
-		detail := ""
+		e := emailRead{tail: localStart(s, from, m[0]), end: m[1]}
+		// An address glued to the one before keeps today's reading.
+		e.start = pastApostrophes(s, min(last, e.tail), e.tail)
 		if reservedEmail(s[m[0]:m[1]]) {
-			detail = "reserved"
+			e.detail = "reserved"
 		}
-		out = append(out, Span{Start: start, End: m[1], Kind: SpanEmail, Detail: detail})
+		if n := len(out); n > 0 && e.tail < out[n-1].end {
+			out[n-1].start = out[n-1].tail // and so does the one before it
+		}
+		out = append(out, e)
+		last = m[1]
 	}
 	return out
+}
+
+// localStart is where the letters and signs of a local part that go on before
+// start begin, at from or after it.
+func localStart(s string, from, start int) int {
+	for start > from {
+		r, n := utf8.DecodeLastRuneInString(s[from:start])
+		if !localRune(r) {
+			break
+		}
+		start -= n
+	}
+	return start
+}
+
+// pastApostrophes takes an address's start back past each apostrophe between
+// two letters, and what a local part holds before it, but not past from. So
+// the quote of a string prefix, as in u'jane@…', reads as the address's too:
+// it hides two characters more, and none of 57 million lines of public code
+// and docs has one.
+func pastApostrophes(s string, from, start int) int {
+	for {
+		n := apostropheBefore(s[from:start], s[start:])
+		if n == 0 {
+			return start
+		}
+		start = localStart(s, from, start-n)
+	}
+}
+
+// apostropheBefore returns the length of the apostrophe that ends before, when
+// a letter stands on both sides of it, or 0. Text writes it straight or curly,
+// doubled or after a backslash as in SQL and code, or as an HTML entity.
+func apostropheBefore(before, after string) int {
+	if r, _ := utf8.DecodeRuneInString(after); !unicode.IsLetter(r) {
+		return 0
+	}
+	n := 0
+	for _, a := range []string{"''", "\\'", "'", "\u2019"} {
+		if strings.HasSuffix(before, a) {
+			n = len(a)
+			break
+		}
+	}
+	if n == 0 && strings.HasSuffix(before, ";") {
+		// 12 bytes hold &apos;, &rsquo; and the numbered ones, with a few zeros.
+		if i := strings.LastIndexByte(before[max(0, len(before)-12):], '&'); i >= 0 {
+			entity := before[max(0, len(before)-12)+i:]
+			if u := html.UnescapeString(entity); u == "'" || u == "\u2019" {
+				n = len(entity)
+			}
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	if r, _ := utf8.DecodeLastRuneInString(before[:len(before)-n]); !unicode.IsLetter(r) {
+		return 0
+	}
+	return n
+}
+
+var (
+	plainApostrophe = strings.NewReplacer("''", "'", "\\'", "'", "\u2019", "'")
+	reEntity        = regexp.MustCompile(`&#?[0-9A-Za-z]{1,10};`)
+)
+
+// EmailReadings reads an email span's text as addresses to compare: the
+// whole one, with each apostrophe before its @ written as ', and the part
+// after the last of them, or "" where it has none. What hides an address takes
+// the whole. What compares two texts takes both: a quote right before an
+// address, as in u'jane@…', reads as an apostrophe of its.
+func EmailReadings(span string) (addr, tail string) {
+	at := strings.LastIndexByte(span, '@')
+	if at < 0 {
+		return span, ""
+	}
+	// Only an apostrophe's entity is read: an address may hold an & of its own.
+	local := plainApostrophe.Replace(reEntity.ReplaceAllStringFunc(span[:at], func(e string) string {
+		if u := html.UnescapeString(e); u == "'" || u == "\u2019" {
+			return "'"
+		}
+		return e
+	}))
+	if i := strings.LastIndexByte(local, '\''); i >= 0 {
+		tail = local[i+1:] + span[at:]
+	}
+	return local + span[at:], tail
 }
 
 // ibanLengths holds the IBAN length of the countries whose length is
@@ -554,14 +684,21 @@ func isAlnumASCII(c byte) bool  { return isLetterASCII(c) || isDigitASCII(c) }
 // isWordByte reports whether c can be part of a word, as \b reads it.
 func isWordByte(c byte) bool { return setWord[c] }
 
+// afterIBAN reports whether the word IBAN stands right before i.
+func afterIBAN(s string, i int) bool {
+	return i >= 4 && strings.EqualFold(s[i-4:i], "iban") && (i == 4 || !isAlnumASCII(s[i-5]))
+}
+
 // findIBANSpans finds IBANs, in any letter case, written with or without
-// spaces between groups, whose checksum is right.
+// spaces between groups, whose checksum is right. An underscore can touch
+// one, as in iban_GB82….pdf, and so can the word IBAN before it; any other
+// letter or digit makes it part of a longer code.
 func findIBANSpans(v *TextView) []Span {
 	s := v.Text
 	var out []Span
 	for i := 0; i+15 <= len(s); i++ {
 		if !isLetterASCII(s[i]) || !isLetterASCII(s[i+1]) || !isDigitASCII(s[i+2]) || !isDigitASCII(s[i+3]) ||
-			i > 0 && isWordByte(s[i-1]) {
+			i > 0 && isAlnumASCII(s[i-1]) && !afterIBAN(s, i) {
 			continue
 		}
 		// The ends of runs of letters and digits, with single spaces
@@ -585,11 +722,14 @@ func findIBANSpans(v *TextView) []Span {
 		ends = append(ends, j)
 		for k := len(ends) - 1; k >= 0; k-- {
 			end := ends[k]
-			if end < len(s) && isWordByte(s[end]) {
+			if end < len(s) && isAlnumASCII(s[end]) {
 				continue
 			}
 			compact := strings.ToUpper(strings.ReplaceAll(s[i:end], " ", ""))
-			if l, ok := ibanLengths[compact[:2]]; ok && len(compact) != l || !isIBAN(compact) {
+			// Beside an underscore only a country of the table counts: the names and
+			// hashes that underscores join start with any two letters.
+			joined := i > 0 && s[i-1] == '_' || end < len(s) && s[end] == '_'
+			if l, ok := ibanLengths[compact[:2]]; ok && len(compact) != l || !ok && joined || !isIBAN(compact) {
 				continue
 			}
 			out = append(out, Span{Start: i, End: end, Kind: SpanIBAN})
@@ -744,7 +884,7 @@ func findIPSpans(v *TextView) []Span {
 		for end > i && s[end-1] == '.' {
 			end--
 		}
-		if (j == len(s) || !isWordByte(s[j])) && strings.Count(s[i:end], ":") >= 2 {
+		if (end < j || j == len(s) || !isWordByte(s[j])) && strings.Count(s[i:end], ":") >= 2 {
 			if ip, err := netip.ParseAddr(s[i:end]); err == nil && ip.Is6() && !ip.IsLoopback() && !ip.IsUnspecified() {
 				out = append(out, Span{Start: i, End: end, Kind: SpanIP})
 			}

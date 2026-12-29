@@ -2,9 +2,11 @@ package preset
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/ProdMask/ProdMask/pkg/dbconn"
 	"github.com/ProdMask/ProdMask/pkg/detect"
 	"github.com/ProdMask/ProdMask/pkg/model"
 	"github.com/ProdMask/ProdMask/pkg/sample"
@@ -15,6 +17,8 @@ import (
 // staff notifications, form mail and connected services. On multisite each
 // kind is one side effect for the whole network, with a site count.
 func (e *env) wordpressEffects(prefixes []string, base string, shops []string) {
+	sort.Strings(e.modeless)
+	e.warnModes("WooCommerce services that hold keys", slices.Compact(e.modeless))
 	e.wordpressCron(prefixes, base)
 	e.wooStaffEmails(shops)
 	e.recipientSettings(prefixes)
@@ -48,20 +52,46 @@ var cronLabels = []cronLabel{
 	{"um_", "Ultimate Member jobs", false, ""},
 }
 
-// cronEvents counts the events of a cron option by hook. WordPress keeps
-// timestamp → hook → hash of the arguments → {schedule, args, interval}.
-func cronEvents(raw string) map[string]int {
-	counts := map[string]int{}
+// cronEvents counts the events of a cron option by hook, and reports whether
+// that's all of them. WordPress keeps timestamp → hook → hash of the arguments →
+// {schedule, args, interval}, and writes the option's version after the events,
+// so an option that was cut, or is too long to walk, shows none.
+func cronEvents(raw string) (counts map[string]int, all bool) {
+	counts = map[string]int{}
 	detect.Walk(raw, func(path []string, _ string) {
-		if len(path) == 4 && path[3] == "schedule" {
+		switch {
+		case len(path) == 4 && path[3] == "schedule":
 			counts[path[1]]++
+		case len(path) == 1 && path[0] == "version":
+			all = true
 		}
 	})
-	return counts
+	return counts, all
+}
+
+// cronHooks adds to named the hooks of cronLabels that stand anywhere in a
+// site's cron option, which the server looks through whole: a backup can stand
+// behind thousands of other events.
+func (e *env) cronHooks(table string, named map[string]bool) {
+	var holds []string
+	var args []any
+	for _, l := range cronLabels {
+		holds = append(holds, "option_value LIKE ? ESCAPE '!'")
+		args = append(args, `%"`+strings.ReplaceAll(l.prefix, "_", "!_")+"%")
+	}
+	rows, err := e.rows(model.SeverityHigh, "SELECT "+strings.Join(holds, ", ")+" FROM "+sample.QuoteIdent(table)+" WHERE option_name = 'cron'", args...)
+	if err != nil {
+		e.warn(fmt.Sprintf("could not look through the scheduled events of %s: %s", table, dbconn.ErrorText(err)))
+	}
+	for _, r := range rows {
+		for i, l := range cronLabels {
+			named[l.prefix] = named[l.prefix] || r[i] == "1"
+		}
+	}
 }
 
 func (e *env) wordpressCron(prefixes []string, base string) {
-	total, siteCount, truncated := 0, 0, false
+	total, siteCount, partial := 0, 0, false
 	byHook := map[string]int{}
 	labels := map[string]bool{}
 	people := false
@@ -69,13 +99,13 @@ func (e *env) wordpressCron(prefixes []string, base string) {
 	var backupServices []string
 	backups := false
 	for _, p := range prefixes {
-		opts := e.options(p+"options", "option_name", "option_value", []string{"cron", "woocommerce_allow_tracking",
+		opts := e.options(model.SeverityHigh, p+"options", "option_name", "option_value", []string{"cron", "woocommerce_allow_tracking",
 			"woocommerce_maxmind_geolocation_settings", "updraft_service"})
 		raw := opts["cron"]
 		if raw == "" {
 			continue
 		}
-		counts := cronEvents(raw)
+		counts, all := cronEvents(raw)
 		n := 0
 		for hook, c := range counts {
 			n += c
@@ -86,7 +116,16 @@ func (e *env) wordpressCron(prefixes []string, base string) {
 		}
 		total += n
 		siteCount++
-		truncated = truncated || len(raw) >= 65535
+		named := map[string]bool{} // the hooks of cronLabels it schedules, by prefix
+		for hook := range counts {
+			for _, l := range cronLabels {
+				named[l.prefix] = named[l.prefix] || strings.HasPrefix(hook, l.prefix)
+			}
+		}
+		if !all {
+			partial = true
+			e.cronHooks(p+"options", named)
+		}
 		if table == "" {
 			table = p + "options"
 		}
@@ -94,26 +133,24 @@ func (e *env) wordpressCron(prefixes []string, base string) {
 			"tracking": yes(opts["woocommerce_allow_tracking"]),
 			"geoip":    detect.Flatten(opts["woocommerce_maxmind_geolocation_settings"])["license_key"] != "",
 		}
-		for hook := range counts {
-			for _, l := range cronLabels {
-				if !strings.HasPrefix(hook, l.prefix) || (l.needs != "" && !on[l.needs]) {
-					continue
+		for _, l := range cronLabels {
+			if !named[l.prefix] || (l.needs != "" && !on[l.needs]) {
+				continue
+			}
+			labels[l.label] = true
+			people = people || l.people
+			if l.prefix == "updraft_backup" {
+				backups = true
+				services, from := opts["updraft_service"], p+"options"
+				if services == "" {
+					// Network-activated, UpdraftPlus keeps its settings for the network.
+					services = e.options(model.SeverityHigh, base+"sitemeta", "meta_key", "meta_value", []string{"updraft_service"})["updraft_service"]
+					from = base + "sitemeta"
 				}
-				labels[l.label] = true
-				people = people || l.people
-				if l.prefix == "updraft_backup" {
-					backups = true
-					services, from := opts["updraft_service"], p+"options"
-					if services == "" {
-						// Network-activated, UpdraftPlus keeps its settings for the network.
-						services = e.options(base+"sitemeta", "meta_key", "meta_value", []string{"updraft_service"})["updraft_service"]
-						from = base + "sitemeta"
-					}
-					if s := updraftServices(services); len(s) > 0 {
-						backupServices = append(backupServices, s...)
-						if backupTable == "" {
-							backupTable = from
-						}
+				if s := updraftServices(services); len(s) > 0 {
+					backupServices = append(backupServices, s...)
+					if backupTable == "" {
+						backupTable = from
 					}
 				}
 			}
@@ -133,7 +170,7 @@ func (e *env) wordpressCron(prefixes []string, base string) {
 		including = ", including " + joinAnd(named)
 	}
 	atLeast := ""
-	if truncated {
+	if partial {
 		atLeast = "at least "
 	}
 	sev := model.SeverityLow
@@ -215,20 +252,27 @@ var wooStaffEmails = []struct{ option, label string }{
 	{"woocommerce_failed_order_settings", "failed"},
 }
 
+// Those it sends to the customer when an order changes, which are on by default
+// too.
+var wooCustomerEmails = []string{"woocommerce_customer_on_hold_order_settings", "woocommerce_customer_processing_order_settings",
+	"woocommerce_customer_completed_order_settings", "woocommerce_customer_refunded_order_settings"}
+
 func (e *env) wooStaffEmails(shops []string) {
-	siteCount := 0
+	siteCount, customers := 0, false
 	var table, item string
 	on := map[string]bool{}
 	for _, p := range shops {
-		keys := make([]string, len(wooStaffEmails))
-		for i, m := range wooStaffEmails {
-			keys[i] = m.option
+		keys := slices.Clone(wooCustomerEmails)
+		for _, m := range wooStaffEmails {
+			keys = append(keys, m.option)
 		}
-		opts := e.options(p+"options", "option_name", "option_value", keys)
+		opts := e.options(model.SeverityNone, p+"options", "option_name", "option_value", keys)
+		isOn := func(option string) bool {
+			return !strings.EqualFold(strings.TrimSpace(detect.Flatten(opts[option])["enabled"]), "no")
+		}
 		enabled := false
 		for _, m := range wooStaffEmails {
-			raw, ok := opts[m.option]
-			if ok && strings.EqualFold(strings.TrimSpace(detect.Flatten(raw)["enabled"]), "no") {
+			if !isOn(m.option) {
 				continue
 			}
 			on[m.label] = true
@@ -239,6 +283,7 @@ func (e *env) wooStaffEmails(shops []string) {
 		}
 		if enabled {
 			siteCount++
+			customers = customers || slices.ContainsFunc(wooCustomerEmails, isOn)
 			if table == "" {
 				table = p + "options"
 			}
@@ -254,6 +299,9 @@ func (e *env) wooStaffEmails(shops []string) {
 		}
 	}
 	lead := fmt.Sprintf("WooCommerce emails store staff about %s orders%s", joinAnd(kinds), sites(siteCount))
+	if customers {
+		lead += ", and customers about their own"
+	}
 	rest := "; staging would email them too"
 	e.sideEffect(model.SideEffect{
 		Platform: wc, Kind: "email", Label: "email store staff", Table: table, Item: item,
@@ -271,26 +319,22 @@ func (e *env) recipientSettings(prefixes []string) {
 	examples := map[string]bool{}
 	for _, p := range prefixes {
 		opts := p + "options"
-		t := e.table(opts)
-		if t == nil || !t.KeyIndex("option_name").Found {
-			if t != nil {
-				e.warn(fmt.Sprintf("skipped the recipient settings of %s: no index on option_name", opts))
-			}
+		if !e.has(opts, "option_name", "option_value") {
 			continue
 		}
-		// Names first, from the index alone; then the values of those rows.
-		rows, err := e.rows("SELECT option_name FROM "+sample.QuoteIdent(opts)+" WHERE option_name LIKE ? LIMIT 50", "%recipient%")
+		// Names first, from the index where there is one; then the values of those rows.
+		rows, err := e.rows(model.SeverityMedium, "SELECT option_name FROM "+sample.QuoteIdent(opts)+" WHERE option_name LIKE ? LIMIT 500", "%recipient%")
 		if err != nil {
 			e.warn(fmt.Sprintf("could not read the recipient settings of %s", opts))
 			continue
 		}
-		atLeast = atLeast || len(rows) == 50
+		atLeast = atLeast || len(rows) == 500
 		var names []string
 		for _, r := range rows {
 			names = append(names, r[0])
 		}
 		n := 0
-		for name, v := range e.options(opts, "option_name", "option_value", names) {
+		for name, v := range e.options(model.SeverityMedium, opts, "option_name", "option_value", names) {
 			if detect.HasEmail(v) {
 				n++
 				examples[detect.ShowKey(name)] = true
@@ -337,15 +381,23 @@ func (e *env) contactForm7(prefixes []string) {
 		if pt == nil || mt == nil || !e.has(posts, "post_type", "post_status") || !e.has(meta, "post_id", "meta_key", "meta_value") {
 			continue
 		}
-		if !pt.KeyIndex("post_type").Found || !mt.KeyIndex("post_id").Found {
-			e.warn(fmt.Sprintf("skipped the Contact Form 7 check of %s: no index on post_type or post_id", posts))
+		var missing []string
+		if !pt.KeyIndex("post_type").Found {
+			missing = append(missing, "on post_type")
+		}
+		if !mt.KeyIndex("post_id").Found {
+			missing = append(missing, "on post_id of "+meta)
+		}
+		if len(missing) > 0 {
+			e.warn(fmt.Sprintf("skipped the Contact Form 7 check of %s: no index %s", posts, strings.Join(missing, " or ")))
+			e.res.Unfinished = append(e.res.Unfinished, model.Unfinished{What: model.UnfinishedRead, CouldHide: model.SeverityMedium, Why: model.NoIndex})
 			continue
 		}
 		q := "SELECT COUNT(DISTINCT p.ID) FROM " + sample.QuoteIdent(posts) + " p JOIN " + sample.QuoteIdent(meta) +
 			" m ON m.post_id = p.ID AND m.meta_key = '_mail' WHERE p.post_type = 'wpcf7_contact_form' AND p.post_status = 'publish'" +
 			" AND NOT EXISTS (SELECT 1 FROM " + sample.QuoteIdent(meta) + " a WHERE a.post_id = p.ID AND a.meta_key = '_additional_settings'" +
 			" AND (a.meta_value LIKE '%demo_mode: on%' OR a.meta_value LIKE '%skip_mail: on%'))"
-		n, err := e.count(q)
+		n, err := e.count(model.SeverityMedium, q)
 		if err != nil {
 			e.warn(fmt.Sprintf("could not count the Contact Form 7 forms of %s", posts))
 			continue
@@ -377,14 +429,10 @@ func (e *env) membershipEmails(shops []string) {
 	var table string
 	for _, p := range shops {
 		opts := p + "options"
-		t := e.table(opts)
-		if t == nil || !t.KeyIndex("option_name").Found {
-			if t != nil {
-				e.warn(fmt.Sprintf("skipped the WooCommerce Memberships emails of %s: no index on option_name", opts))
-			}
+		if !e.has(opts, "option_name", "option_value") {
 			continue
 		}
-		rows, err := e.rows("SELECT option_name, LEFT(option_value, 65535) FROM "+sample.QuoteIdent(opts)+
+		rows, err := e.rows(model.SeverityHigh, "SELECT option_name, LEFT(option_value, 65535) FROM "+sample.QuoteIdent(opts)+
 			" WHERE option_name LIKE ? ESCAPE '!' LIMIT 50", "woocommerce!_wc!_memberships!_%!_settings")
 		if err != nil {
 			e.warn(fmt.Sprintf("could not read the WooCommerce Memberships emails of %s", opts))
@@ -427,9 +475,9 @@ func (e *env) connections(prefixes []string, base string, shops []string) {
 	jetpack, wooCom, services := false, false, false
 	siteCount := 0
 	var table string
-	network := e.options(base+"sitemeta", "meta_key", "meta_value", []string{"active_sitewide_plugins"})["active_sitewide_plugins"]
+	network := e.options(model.SeverityHigh, base+"sitemeta", "meta_key", "meta_value", []string{"active_sitewide_plugins"})["active_sitewide_plugins"]
 	for _, p := range prefixes {
-		opts := e.options(p+"options", "option_name", "option_value",
+		opts := e.options(model.SeverityHigh, p+"options", "option_name", "option_value",
 			[]string{"jetpack_private_options", "woocommerce_helper_data", "active_plugins"})
 		j := detect.Flatten(opts["jetpack_private_options"])["blog_token"] != ""
 		w := detect.Flatten(opts["woocommerce_helper_data"])["auth.access_token"] != ""
@@ -488,7 +536,7 @@ func (e *env) networkMail(base string) {
 	for i, m := range mailPlugins {
 		keys[i] = m.option
 	}
-	opts := e.options(t, "meta_key", "meta_value", keys)
+	opts := e.options(model.SeverityCritical, t, "meta_key", "meta_value", keys)
 	for _, m := range mailPlugins {
 		raw, ok := opts[m.option]
 		if !ok || strings.TrimSpace(raw) == "" {

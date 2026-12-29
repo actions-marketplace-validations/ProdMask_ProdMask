@@ -26,6 +26,7 @@ type dumpScan struct {
 	noColor        bool
 	threshold      model.Severity
 	failOn         string
+	except         []string // --fail-except's
 }
 
 // dumpProgress is the progress line of a read of a dump: the pass of passes,
@@ -136,19 +137,7 @@ func runScanDump(ctx context.Context, env *Env, d dumpScan) int {
 		fmt.Fprintln(stderr, "prodmask: the dump could not be read to its end, so the report covers only what was read, by names alone. The check fails.")
 		return ExitError
 	}
-	if d.threshold != model.SeverityNone && res.Summary.Highest >= d.threshold {
-		fmt.Fprintf(stderr, "prodmask: found %s-severity items (--fail-on %s)\n", res.Summary.Highest, d.threshold)
-		return ExitFindings
-	}
-	if n := unreadCounted(res.Dump, res.Database); d.threshold != model.SeverityNone && n > 0 {
-		what := report.Count(int64(n)) + " statements of the dump weren't"
-		if n == 1 {
-			what = "1 statement of the dump wasn't"
-		}
-		fmt.Fprintf(stderr, "prodmask: %s read, so the check at --fail-on %s is incomplete and the gate fails: see the report.\n", what, d.failOn)
-		return ExitError
-	}
-	return ExitOK
+	return scanStatus(stderr, res, d.threshold, d.failOn, d.except)
 }
 
 // unreadCounted is how many unread statements count against the gate: those

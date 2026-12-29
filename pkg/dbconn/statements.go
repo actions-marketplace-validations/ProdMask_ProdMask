@@ -3,6 +3,7 @@ package dbconn
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -312,7 +313,7 @@ func skipGroup(toks []stmtToken, i int) int {
 // Statement token kinds.
 const (
 	tokWord   = iota + 1 // a keyword or bare name, upper-cased
-	tokQuoted            // a string in single quotes, whose text is dropped, or text in backticks or double quotes, upper-cased
+	tokQuoted            // a string in single quotes, whose text is in value, or text in backticks or double quotes, upper-cased
 	tokPunct             // one punctuation character
 )
 
@@ -323,6 +324,12 @@ type stmtToken struct {
 	// name's doubled quotes made one; str marks a string in single quotes.
 	raw string
 	str bool
+	// value is a string's own text, with a doubled quote as one, and double
+	// marks a name in double quotes.
+	value  string
+	double bool
+	// start and end are where the token stands in the statement.
+	start, end int
 	// glued marks a token that starts where the one before it ends, with
 	// no space or comment between: the servers read a word glued to a dot
 	// as a qualifier, and a dot after a space with a digit glued to it as
@@ -359,19 +366,47 @@ func hasControlByte(s string) bool {
 // server runs what they hold, and so is a string holding a backslash: where
 // such a string ends depends on the session's sql_mode. So is a control
 // character anywhere outside a string or quoted name, comments included.
+//
+// A number with a word right after it, such as 1.5x, is refused too: the
+// servers end a number by rules of their own and read the word apart, where
+// these tokens would hide it. So is a backslash outside strings, quoted names
+// and comments: some servers read \N as NULL, and what follows it as a word.
 func statementTokens(q string) ([]stmtToken, error) {
 	var out []stmtToken
 	last := -1
 	add := func(t stmtToken, start, end int) {
-		t.glued = start == last
+		t.glued, t.start, t.end = start == last, start, end
 		last = end
 		out = append(out, t)
 	}
+	// number is numberEnd's last answer, where a decimal or exponent number
+	// ends. name is right after the last dot that follows a word, where a name
+	// may start.
+	number, name := -1, -1
 	for i := 0; i < len(q); {
 		c := q[i]
+		// prev is the token that ends right here, if one does.
+		var prev stmtToken
+		if i == last {
+			prev = out[len(out)-1]
+		}
+		switch {
+		case c == '.' && prev.kind == tokWord && i != number && !bitLiteral.MatchString(prev.raw):
+			// A name ends right at this dot, so a word right after it is a
+			// name too, digits first or not, as in shop.2024_sales. The dot
+			// inside 1.5 comes here as well, its number read whole before.
+			name = i + 1
+		case digitAt(q, i) && i != name, c == '.' && digitAt(q, i+1):
+			number = numberEnd(q, i)
+			if number > i && number < len(q) && wordByte(q[number]) {
+				return nil, refuseStatement("a number with a word right after it; put a space between them, or backticks around a name that starts with a digit")
+			}
+		}
 		switch {
 		case controlByte(c):
 			return nil, refuseStatement("a control character outside a string or quoted name")
+		case c == '\\':
+			return nil, refuseStatement(`a backslash outside a string; write NULL for \N, and leave out \G`)
 		case c <= ' ':
 			i++
 		case c == '#', c == '-' && strings.HasPrefix(q[i:], "--") && (i+2 == len(q) || q[i+2] <= ' '):
@@ -412,11 +447,13 @@ func statementTokens(q string) ([]stmtToken, error) {
 			if j >= len(q) {
 				return nil, refuseStatement("an unterminated string or name")
 			}
-			t := stmtToken{kind: tokQuoted, str: c == '\''}
-			if c != '\'' {
-				// A quoted name keeps its text, with a doubled quote as one.
-				t.raw = strings.ReplaceAll(q[i+1:j], string([]byte{c, c}), string(c))
-				t.text = strings.ToUpper(t.raw)
+			t := stmtToken{kind: tokQuoted, str: c == '\'', double: c == '"'}
+			// The text between the quotes, with a doubled quote as one.
+			text := strings.ReplaceAll(q[i+1:j], string([]byte{c, c}), string(c))
+			if t.str {
+				t.value = text
+			} else {
+				t.raw, t.text = text, upper(text)
 			}
 			add(t, i, j+1)
 			i = j + 1
@@ -425,8 +462,10 @@ func statementTokens(q string) ([]stmtToken, error) {
 			for j < len(q) && wordByte(q[j]) {
 				j++
 			}
-			add(stmtToken{kind: tokWord, text: strings.ToUpper(q[i:j]), raw: q[i:j]}, i, j)
+			add(stmtToken{kind: tokWord, text: upper(q[i:j]), raw: q[i:j]}, i, j)
 			i = j
+		case c == '[' || c == ']':
+			return nil, refuseStatement("a square bracket outside a string or quoted name")
 		default:
 			add(stmtToken{kind: tokPunct, text: q[i : i+1]}, i, i+1)
 			i++
@@ -435,6 +474,56 @@ func statementTokens(q string) ([]stmtToken, error) {
 	return out, nil
 }
 
+// upper upper-cases the letters a to z and no others, as the servers read
+// their keywords: to them a dotless i is no I, and the text keeps its length.
+func upper(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'a' && c <= 'z' {
+			b[i] = c - 'a' + 'A'
+		}
+	}
+	return string(b)
+}
+
 func wordByte(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 0x80
+}
+
+func digitAt(q string, i int) bool { return i < len(q) && q[i] >= '0' && q[i] <= '9' }
+
+// bitLiteral matches a word that is a whole hexadecimal or binary literal,
+// and so a number. With X or B in upper case the servers read a name.
+var bitLiteral = regexp.MustCompile(`^0(?:x[0-9A-Fa-f]+|b[01]+)$`)
+
+// numberEnd returns where MySQL and MariaDB end the decimal or exponent
+// number at q[i:], such as 1.5, .5 or 1e+5, and i where there is none: at a
+// whole number, or a name such as 2024_sales, 1e or 0x1z. An e with no digit
+// after it, as in 1.e, is left out, so that it's refused as a word: the
+// servers don't agree on how to read it.
+func numberEnd(q string, i int) int {
+	digits := func(j int) int {
+		for digitAt(q, j) {
+			j++
+		}
+		return j
+	}
+	end := digits(i)
+	decimal := end < len(q) && q[end] == '.'
+	if decimal {
+		end = digits(end + 1)
+	}
+	if end < len(q) && (q[end] == 'e' || q[end] == 'E') {
+		exponent := end + 1
+		if exponent < len(q) && (q[exponent] == '+' || q[exponent] == '-') {
+			exponent++
+		}
+		if digitAt(q, exponent) {
+			return digits(exponent)
+		}
+	}
+	if decimal {
+		return end
+	}
+	return i
 }

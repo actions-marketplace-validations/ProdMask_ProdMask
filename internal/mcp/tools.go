@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -25,23 +26,29 @@ const (
 		"recognised; anything it didn't recognise is shown as stored. For no real customer details, point the agent " +
 		"at a prodmask Pro copy."
 	standingCopy = "The _prodmask marker says this is a masked prodmask copy, and the person who set this up said so: " +
-		"values are shown as stored, except secrets."
+		"values are shown as stored, except those with the form of a secret, such as an API key or a password hash."
 )
 
 // notCaught is what the replacement doesn't catch.
 var notCaught = []string{
 	"a column renamed to another column of the same table and type, such as last_name AS city",
-	"computed columns, judged by their label and values only, such as CONCAT(first_name, ' ', last_name) AS customer",
+	"computed columns, judged by their label and values only, such as CONCAT(first_name, ' ', last_name) AS customer, and a column " +
+		"renamed in a subquery, a CTE or a UNION, under a table alias used twice or named like a keyword such as offset, " +
+		"or on MySQL in a GROUP BY … WITH ROLLUP; what the scan flags inside JSON or serialized text stays replaced there",
 	"people named in free text",
 	"key/value keys that neither the sample nor the name rules flag",
-	"a view's columns whose names and values don't show what they hold",
+	"people's names used as keys, in a settings table or inside a JSON value",
+	"a view's columns whose names and values don't show what they hold, a key/value table read through a view included",
+	"JSON or serialized text in a binary column that a query turns into text, judged by the values of each result only",
+	"a number column that says nothing itself, though a foreign key joins it to one that is replaced",
 	"low-confidence findings, which aren't replaced",
 	"a value inside JSON or serialized text whose nearest key says nothing, though a key above it does: only the nearest key is read",
-	"keys inside JSON or serialized text that read as records about people, such as logins, at a level that only findings past " +
-		"the scan's first 25 for the column, or for the key in a key/value table, would show",
-	"keys that read as records about people in a column a query renames or computes, or reads through a view",
-	"in a key/value table, a value at a flagged path of its key other than the strongest finding's, unless its key's name or " +
-		"its text reads as personal data",
+	"a value under a JSON key that the sample didn't have, once a statement parts it from that key, as config->'$.smtp.*' does",
+	"numbers and dates made from a key/value table's values or from a value inside JSON, judged by their label and values only, " +
+		"such as CAST(meta_value AS DATE) AS d",
+	"a table reloaded, or swapped for one with the same columns, after prodmask first sampled it: its columns keep that sample's " +
+		"verdict; and one swapped away and back while a statement runs",
+	"a value kept in a user variable and read back by a later statement",
 	"an agent that sets out to get around the replacement",
 }
 
@@ -230,7 +237,7 @@ func (s *Server) describeTable(c *connection, name string) (ToolResult, string) 
 		Relationships []relationship `json:"relationships,omitempty"`
 	}{Table: report.Clean(t.Name), Kind: kind(t), Comment: s.showText(c, t.Comment)}
 	for _, col := range t.Columns {
-		answer.Columns = append(answer.Columns, column{Name: report.Clean(col.Name), Type: report.Clean(col.ColumnType), Nullable: col.Nullable,
+		answer.Columns = append(answer.Columns, column{Name: report.Clean(col.Name), Type: s.showText(c, col.ColumnType), Nullable: col.Nullable,
 			Key: col.Key, Extra: report.Clean(col.Extra), Comment: s.showText(c, col.Comment), NameSays: nameSays(c, t, col)})
 	}
 	for _, ix := range t.Indexes {
@@ -276,13 +283,97 @@ func (s *Server) query(ctx context.Context, c *connection, statement string, max
 	}
 	c.databases = names
 	res, err := c.runner.queryHeld(ctx, statement, maxRows)
+	again := "" // what the call's line says of a read again
+	if err == nil && !c.copyShown {
+		same, ok := c.tablesHold(ctx, statement)
+		if ok && !same {
+			// A table the statement names was made, renamed or changed
+			// since the schema was read: the schema is read again, and the
+			// rows after it.
+			if err = s.readSchema(ctx, c); err == nil {
+				again = ", tables read again"
+				res, err = c.runner.queryHeld(ctx, statement, maxRows)
+			}
+			if err == nil {
+				same, ok = c.tablesHold(ctx, statement)
+				if ok && !same {
+					err = errTablesChanging
+				}
+			}
+		}
+		if err == nil && !ok {
+			err = errTablesUnchecked
+		}
+	}
 	if err != nil {
 		words, outcome := errorWords(err, statement)
-		return ToolResult{Text: words, IsError: true}, outcome
+		return ToolResult{Text: words, IsError: true}, outcome + again
 	}
 	shown, replaced, withheld := s.show(ctx, c, statement, res)
 	shown.TimeMS = time.Since(start).Milliseconds()
-	return jsonText(shown), fmt.Sprintf("%d rows, %d values replaced, %d withheld", len(shown.Rows), replaced, withheld)
+	return jsonText(shown), fmt.Sprintf("%d rows, %d values replaced, %d withheld", len(shown.Rows), replaced, withheld) + again
+}
+
+// query's answers, with no rows, when a table the statement names changed at
+// both its runs, or the check of its tables failed.
+const (
+	errTablesChanging  = refusalError("a table the statement names changed again while it ran; try again")
+	errTablesUnchecked = refusalError("prodmask couldn't check the tables the statement names; try again")
+)
+
+const (
+	// tablesQuery lists the tables, by introspect.Load's own condition. It
+	// reads only their names: for their kinds MariaDB would open each one,
+	// and wait for one that a schema change holds.
+	tablesQuery = "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?"
+	// lookQuery reads a table's kind, upper-cased as Load does, then its
+	// columns with their types.
+	lookQuery = "SELECT UPPER(TABLE_TYPE) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? " +
+		"UNION ALL SELECT CONCAT(COLUMN_NAME, ' ', COLUMN_TYPE) FROM information_schema.COLUMNS " +
+		"WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?"
+)
+
+// tablesHold reports whether the tables a statement names are now as the
+// schema holds them: the same ones, of the same kind, with the same
+// columns. ok is false when a read failed.
+//
+// query asks once the statement has run: a statement that waits for a schema
+// change reads the changed table, which a check before it wouldn't see. Every
+// name in the statement counts, not only the tables the alias walk read, so a
+// form the walk misses is checked too. Only a listed table is looked at:
+// asked by name, MariaDB gives seq_1_to_3, which it doesn't list, so the
+// schema never holds it. The kind counts, since a view is judged by its names
+// and values alone. Both sides are sorted, since no server promises an order.
+func (c *connection) tablesHold(ctx context.Context, statement string) (same, ok bool) {
+	named := dbconn.StatementAliases(statement).Names
+	names := readNames(ctx, c.tools, tablesQuery, c.database)
+	if names == nil {
+		return false, false
+	}
+	now := map[string][]string{}
+	for _, name := range names {
+		if !named[strings.ToLower(name)] {
+			continue
+		}
+		look := readNames(ctx, c.tools, lookQuery, c.database, name, c.database, name)
+		if look == nil {
+			return false, false
+		}
+		slices.Sort(look)
+		now[name] = look
+	}
+	held := map[string][]string{}
+	for _, t := range c.schema.Tables {
+		if named[strings.ToLower(t.Name)] {
+			look := []string{t.Type}
+			for _, col := range t.Columns {
+				look = append(look, col.Name+" "+col.ColumnType)
+			}
+			slices.Sort(look)
+			held[t.Name] = look
+		}
+	}
+	return maps.EqualFunc(now, held, slices.Equal[[]string]), true
 }
 
 // errorWords says why a statement failed, in fixed words, and the outcome

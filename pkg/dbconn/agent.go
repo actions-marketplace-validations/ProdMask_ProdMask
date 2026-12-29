@@ -200,6 +200,21 @@ func (a *agentCheck) token(k int) error {
 		return refuseAgent("PROCEDURE, which runs a procedure over the result")
 	case t.word("CURRENT_USER"), t.word("CURRENT_ROLE"):
 		return refuseAgent(t.text + ", which returns the login's account")
+	case t.word("SQL_CACHE") && (a.at(k-1).word("SELECT") || a.at(k-1).kind == tokWord && selectModifiers[a.at(k-1).text]):
+		// The walk takes it for a modifier there (columns.go), where MySQL
+		// from 8.0 reads a column's name: it dropped the word, and kept
+		// SQL_NO_CACHE. Anywhere else it's a name to both.
+		return refuseAgent("SQL_CACHE after SELECT, where MySQL 8 reads a column's name; leave it out, or quote the column's name")
+	case t.kind == tokWord && strings.HasPrefix(t.text, "_") && !a.at(k-1).is('.') &&
+		(a.at(k+1).kind == tokWord && bitLiteral.MatchString(a.at(k+1).raw) ||
+			(a.at(k+1).word("X") || a.at(k+1).word("B")) && a.at(k+2).str && a.at(k+2).glued):
+		// The servers may name its column after the converted value, as they
+		// do a string's (converted).
+		return refuseAgent("a character set's name before a hex or bit value; write the text as a string")
+	case t.kind == tokQuoted && strings.Contains(t.raw+t.value, "\x00"):
+		return refuseAgent("a string or quoted name holding a NUL character, where the server cuts a column's name")
+	case isString(t) && a.converted(k):
+		return refuseAgent("a string after a character set's name, with letters the server may change in a column's name")
 	case t.kind == tokQuoted && !t.str && strings.Contains(t.raw, "."):
 		return refuseAgent("a quoted name holding a dot, which prodmask can't tell from a table's name and a column's; pick another")
 	case t.is('@') && a.at(k+1).is('@') && !a.at(k-1).is('@'):
@@ -210,6 +225,29 @@ func (a *agentCheck) token(k int) error {
 		return a.call(k)
 	}
 	return nil
+}
+
+// converted reports a string at token k, alone or after others beside it,
+// that follows a character set's name and holds letters the server converts
+// or drops when it names a column after it: those outside ASCII, or for
+// UTF-8 of three bytes, those of four. In the character sets of two or four
+// bytes a letter, in swe7 and filename some ASCII too, so any string after
+// those.
+func (a *agentCheck) converted(k int) bool {
+	text := a.toks[k].raw + a.toks[k].value
+	for isString(a.at(k - 1)) {
+		k--
+	}
+	set := a.at(k - 1)
+	switch set.text {
+	case "_UTF8MB4":
+		return false
+	case "_UCS2", "_UTF16", "_UTF16LE", "_UTF32", "_SWE7", "_FILENAME":
+		return set.kind == tokWord
+	case "_UTF8MB3", "_UTF8", "N":
+		return set.kind == tokWord && strings.ContainsFunc(text, func(r rune) bool { return r > 0xffff })
+	}
+	return set.kind == tokWord && strings.HasPrefix(set.text, "_") && !isASCII(text)
 }
 
 // agentVariables are the system variables an agent may read with @@.
@@ -227,10 +265,13 @@ func (a *agentCheck) variable(k int) error {
 	if s := a.at(k); (s.word("SESSION") || s.word("GLOBAL") || s.word("LOCAL")) && a.at(k+1).is('.') {
 		k += 2
 	}
-	if n := a.at(k); isName(n) && agentVariables[n.text] {
-		return nil
+	switch n := a.at(k); {
+	case !isName(n) || !agentVariables[n.text]:
+		return refuseAgent(fmt.Sprintf("the system variable %s, which prodmask doesn't show; it shows server settings such as @@version and @@sql_mode", shown(n)))
+	case a.at(k + 1).is('.'):
+		return refuseAgent(fmt.Sprintf("a dot after the system variable %s", shown(n)))
 	}
-	return refuseAgent(fmt.Sprintf("the system variable %s, which prodmask doesn't show; it shows server settings such as @@version and @@sql_mode", shown(a.at(k))))
+	return nil
 }
 
 // agentInfoTables are the information_schema tables an agent may read.
@@ -348,6 +389,7 @@ var classWords = map[funcClass]string{
 	classFile:    "reads a file on the server",
 	classServer:  "reads or changes the server's own state",
 	classAccount: "returns an account or a host",
+	classLabel:   "names a column after a value, so prodmask can't tell where the column comes from",
 }
 
 // call checks the name before the '(' at token k+1.
@@ -375,6 +417,10 @@ func (a *agentCheck) call(k int) error {
 	}
 	if f, ok := agentFuncs[t.text]; ok && a.builtIn(f) && t.kind == tokWord {
 		if f.class.allowed() {
+			// The server lets no new loadable function have a name the list
+			// allows. So a call it doesn't read as its own function's, such as
+			// POINT(1) on MariaDB, reaches a stored function of this database,
+			// which an agent may call by its qualified name anyway.
 			return nil
 		}
 		return refuseAgent(fmt.Sprintf("a call to %s, which %s", t.text, classWords[f.class]))

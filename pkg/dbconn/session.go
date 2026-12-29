@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -63,7 +64,8 @@ type SessionOptions struct {
 	Label string
 	// SelectLimit, above zero, sets sql_select_limit on every connection:
 	// the server sends at most that many rows of a statement without its
-	// own LIMIT.
+	// own LIMIT. At zero, a limit the server sets for every connection is
+	// lifted.
 	SelectLimit int
 	// ServerBigSelects leaves sql_big_selects at the server's value, so a
 	// DBA's max_join_size keeps refusing the largest joins.
@@ -201,24 +203,35 @@ func (s *Session) probe(ctx context.Context, cfg *mysql.Config, label string) (m
 	// sql_big_selects: a host with a low max_join_size refuses bigger reads
 	// otherwise, and a DSN's own setting for it is dropped.
 	params := map[string]string{"autocommit": "1", "lock_wait_timeout": "5", "sql_big_selects": "1"}
-	switch {
-	case hasVariable(ctx, conn, "transaction_read_only"):
-		params["transaction_read_only"] = "1"
-	case hasVariable(ctx, conn, "tx_read_only"):
-		params["tx_read_only"] = "1"
-	default:
+	limited, err := rowLimited(ctx, conn)
+	if err != nil {
+		return nil, fmt.Errorf("read sql_select_limit: %w", err)
+	}
+	if limited {
+		params["sql_select_limit"] = noRowLimit
+	}
+	readOnly, err := firstVariable(ctx, conn, "transaction_read_only", "tx_read_only")
+	if err != nil {
+		return nil, err
+	}
+	if readOnly != "" {
+		params[readOnly] = "1"
+	} else {
 		s.warn(noReadOnlyWarning)
 	}
-	switch {
-	case flavor == "mariadb" && hasVariable(ctx, conn, "max_statement_time"):
-		params["max_statement_time"] = strconv.FormatFloat(s.Timeout.Seconds(), 'f', -1, 64)
-		s.ServerTimeout = true
-	case flavor == "mysql" && hasVariable(ctx, conn, "max_execution_time"):
-		params["max_execution_time"] = strconv.FormatInt(s.Timeout.Milliseconds(), 10)
-		s.ServerTimeout = true
+	limit, err := timeLimitVariable(ctx, conn, flavor)
+	if err != nil {
+		return nil, err
+	}
+	switch limit {
+	case "max_statement_time":
+		params[limit] = strconv.FormatFloat(s.Timeout.Seconds(), 'f', -1, 64)
+	case "max_execution_time":
+		params[limit] = strconv.FormatInt(s.Timeout.Milliseconds(), 10)
 	default:
 		s.warn("the server has no statement timeout setting; slow queries are only stopped by the client-side timeout")
 	}
+	s.ServerTimeout = limit != ""
 
 	if privs := s.writePrivileges(ctx, conn); len(privs) > 0 {
 		s.warn(fmt.Sprintf("the scan user can change `%s` (%s). prodmask only reads, but a SELECT-only user is safer: "+
@@ -231,9 +244,62 @@ func (s *Session) probe(ctx context.Context, cfg *mysql.Config, label string) (m
 // transaction_read_only nor tx_read_only.
 const noReadOnlyWarning = "the server cannot mark the session read-only; every statement prodmask sends is still checked to be a read"
 
-func hasVariable(ctx context.Context, conn *sql.Conn, name string) bool {
+// timeLimitVariable returns the session variable that holds the server's own
+// time limit for a statement, or "" on a server without one.
+func timeLimitVariable(ctx context.Context, conn *sql.Conn, flavor string) (string, error) {
+	if flavor == "mariadb" {
+		return firstVariable(ctx, conn, "max_statement_time")
+	}
+	return firstVariable(ctx, conn, "max_execution_time")
+}
+
+// firstVariable returns the first of these session variables that the server
+// has, or "". An error means that it doesn't have that one, unless the
+// statement was stopped or the connection lost: that says nothing about the
+// server, so the error comes back.
+func firstVariable(ctx context.Context, conn *sql.Conn, names ...string) (string, error) {
+	for _, name := range names {
+		var v sql.NullString
+		err := conn.QueryRowContext(ctx, "SELECT @@SESSION."+name).Scan(&v)
+		switch {
+		case err == nil:
+			return name, nil
+		case IsTimeout(err), connectionLost(err):
+			return "", fmt.Errorf("read %s: %w", name, err)
+		}
+	}
+	return "", nil
+}
+
+// noRowLimit is the sql_select_limit that lifts a server's own: 2^63-1, the
+// largest number a server that keeps the variable signed takes. MySQL's and
+// MariaDB's default, 2^64-1, is past it.
+const noRowLimit = "9223372036854775807"
+
+// rowLimited reports whether the server cuts what the connection reads: under
+// a sql_select_limit, a SELECT without its own LIMIT ends early, with no
+// error. A number too large for its column's type is no limit, and neither is
+// an error from the server, unless the statement was stopped or the
+// connection lost. Those, and any other error, come back.
+func rowLimited(ctx context.Context, conn *sql.Conn) (bool, error) {
 	var v sql.NullString
-	return conn.QueryRowContext(ctx, "SELECT @@SESSION."+name).Scan(&v) == nil
+	err := conn.QueryRowContext(ctx, "SELECT @@SESSION.sql_select_limit").Scan(&v)
+	var my *mysql.MySQLError
+	switch {
+	case err == nil:
+		return cutsReads(v), nil
+	case errors.Is(err, strconv.ErrRange), errors.As(err, &my) && !IsTimeout(err) && !connectionLost(err):
+		return false, nil
+	}
+	return false, err
+}
+
+// cutsReads reports whether a sql_select_limit is a whole number above zero
+// and under noRowLimit. Vitess reads zero for no limit, and the default is
+// past what ParseInt takes.
+func cutsReads(limit sql.NullString) bool {
+	n, err := strconv.ParseInt(limit.String, 10, 64)
+	return err == nil && n > 0 && n < math.MaxInt64
 }
 
 // verifyReadOnly checks that the session variables took effect.
@@ -287,64 +353,6 @@ func WritePrivileges(grants []string, database string) []string {
 		}
 	}
 	return out
-}
-
-func splitPrivileges(s string) []string {
-	// Drop column lists such as UPDATE (a, b).
-	var b strings.Builder
-	depth := 0
-	for _, r := range s {
-		switch {
-		case r == '(':
-			depth++
-		case r == ')':
-			if depth > 0 {
-				depth--
-			}
-		case depth == 0:
-			b.WriteRune(r)
-		}
-	}
-	var out []string
-	for _, p := range strings.Split(b.String(), ",") {
-		if p = strings.Join(strings.Fields(p), " "); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// grantCovers reports whether a grant target such as *.*, `shop`.* or
-// `shop`.`orders` applies to the database.
-func grantCovers(target, database string) bool {
-	upper := strings.ToUpper(target)
-	for _, kw := range []string{"TABLE ", "PROCEDURE ", "FUNCTION ", "PACKAGE BODY ", "PACKAGE "} {
-		if strings.HasPrefix(upper, kw) {
-			target = strings.TrimSpace(target[len(kw):])
-			break
-		}
-	}
-	var db string
-	if strings.HasPrefix(target, "`") {
-		end := 1
-		for end < len(target) {
-			if target[end] == '`' {
-				if end+1 < len(target) && target[end+1] == '`' {
-					end += 2
-					continue
-				}
-				break
-			}
-			end++
-		}
-		db = strings.ReplaceAll(target[1:min(end, len(target))], "``", "`")
-	} else {
-		db, _, _ = strings.Cut(target, ".")
-	}
-	if db == "*" {
-		return true
-	}
-	return grantPattern(db).MatchString(database)
 }
 
 // grantPattern turns a database name from a grant into a regexp: % matches

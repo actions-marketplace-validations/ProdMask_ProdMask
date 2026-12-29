@@ -169,6 +169,242 @@ func TestPasswordServices(t *testing.T) {
 	})
 }
 
+// A password's name in another language is judged as password is, and a
+// system's pass as smtp_pass is.
+func TestPasswordOtherNames(t *testing.T) {
+	hashes := []string{bcryptValue(1), bcryptValue(2), bcryptValue(3)}
+	checkPW(t, []pwCase{
+		{"German users' hashes", subject("benutzer", "passwort", "varchar"), hashes,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"Portuguese users' MD5", subject("usuarios", "senha", "varchar"), repeat(3, hexValue("5f4dcc3b", 32)),
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"French users' plain text", subject("utilisateurs", "mot_de_passe", "varchar"), typed,
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		{"a label's language", subject("accounts", "password_de", "varchar"), typed,
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"a module's", setting("wp_options", "acme_passwort"), []string{"Xy9pQr2mWz"},
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"a mode", setting("wp_options", "acme_passwort"), []string{"plain"},
+			model.CatPasswordHash, model.SeverityLow, model.ConfidenceLow, ""},
+		{"a server's hex password", setting("wp_options", "smtp_passwort"), []string{hexValue("a1b2c3", 24)},
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"a system's", setting("core_config_data", "sms/general/pass"), []string{"Xy9pQr2mWz"},
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"a system's, encrypted", setting("wp_options", "acme_soap_pass"), []string{fill("eyJpdiI6", 200)},
+			model.CatSecret, model.SeverityHigh, model.ConfidenceMedium, "null"},
+		{"partners' own hashes", subject("partners", "partner_pass", "varchar"), hashes,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"users' own hashes", subject("users", "auth_pass", "varchar"), hashes,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"mailboxes' own hashes", subject("mailboxes", "app_pass", "varchar"), hashes,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"users' own, typed", subject("users", "auth_pass", "varchar"), typed,
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+	})
+}
+
+// A name that ends in pass counts where the values are hashes or look typed,
+// whatever its table is called: a pass can be a ticket or a test's result.
+func TestPassByValues(t *testing.T) {
+	md5s := []string{hexValue("5f4dcc3b", 32), hexValue("e10adc39", 32), hexValue("25d55ad2", 32)}
+	checkPW(t, []pwCase{
+		{"members", subject("adherent", "pass", "varchar"), typed,
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		{"weak ones", subject("adherent", "pass", "varchar"), []string{"tiger", "maria1980", "48151623", "sommer"},
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		{"one of six characters", subject("adherent", "pass", "varchar"), []string{"hund12"},
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		{"one as long as a DES hash", subject("adherent", "pass", "varchar"), []string{"sommer2024xyz"},
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		{"some beside bcrypt", subject("adherent", "pass", "varchar"), append(repeat(9, bcryptValue(1)), typed[:2]...),
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		{"members' hashes", subject("adherent", "pass", "varchar"), md5s,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"hashes of 16 digits", subject("adherent", "pass", "varchar"), []string{"a1b2c3d4e5f60718", "0f1e2d3c4b5a6978"},
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"a column named for its hashes", subject("adherent", "pass_crypted", "varchar"), md5s,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"the same in a users' table", subject("user", "pass_crypted", "varchar"), md5s,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"an old one", subject("admin", "prev_pass1", "varchar"), md5s,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"another", subject("admin", "pass_old", "varchar"), md5s,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"a column named for its hashes' kind", subject("adherent", "pass_md5", "varchar"), md5s,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"the same with another", subject("user", "pass_sha256", "varchar"), []string{hexValue("8d969eef", 64), hexValue("5994471a", 64)},
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"a partner's", subject("partners", "partner_pass", "varchar"), typed,
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"a share's", subject("links", "share_pass", "varchar"), typed[:2],
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"a module's", setting("wp_options", "acs_pass"), []string{"kQ7rT2vX"},
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		// Another word of the name says something else, and the values a password.
+		{"a page's", setting("wp_options", "facebook_pass"), []string{"kQ7rT2vX"},
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"a company's", subject("partners", "company_pass", "varchar"), typed,
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"a website's hashes", subject("partners", "website_pass", "varchar"), md5s,
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		{"a phone line's", subject("partners", "landline_pass", "varchar"), typed,
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"an ID card's", setting("wp_options", "cnic_pass"), []string{"kQ7rT2vX"},
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		{"a city's ticket", subject("tours", "city_pass", "varchar"), []string{"citycard24h", "citycard48h", "citycard72h"},
+			model.CatCity, model.SeverityMedium, model.ConfidenceMedium, "fake_city"},
+	})
+	fs := Analyze(setting("wp_options", "acme_settings"), namedProfile("acme_settings", `{"user":"acme","pass":"kQ7rT2vX"}`))
+	if f := find(fs, model.CatSecret, "pass"); f == nil || f.Severity != model.SeverityCritical {
+		t.Errorf("a pass in a setting's array: got %+v", fs)
+	}
+
+	for _, c := range []struct {
+		sub    Subject
+		values []string
+	}{
+		{subject("ski_prices", "pass", "varchar"), []string{"1-day-adult", "3-day-adult", "season-child"}},
+		{subject("lifts", "pass", "varchar"), []string{"Premium", "Standard", "gold", "Season"}},
+		{subject("routes", "pass", "varchar"), []string{"Col de Tende", "Furka", "Brenner"}},
+		{subject("holders", "pass", "varchar"), []string{"X7K2P9", "Q1Z8R4", "M5N3T7"}},
+		{subject("holders", "pass", "varchar"), []string{"9b2f7c1e-1a2b-4c3d-8e4f-5a6b7c8d9e0f"}},
+		{subject("textures", "pass", "varchar"), []string{"gold.png", "main2.png"}},
+		{subject("results", "pass", "varchar"), []string{"ok", "fail", "12 of 14", "98%", "1"}},
+		{subject("phase", "pass", "varchar"), []string{"pass1", "pass2", "3"}},
+		{subject("gyms", "pass", "varchar"), []string{"30Days", "12months"}},
+		{subject("events", "partner_pass", "varchar"), []string{"X7K2P9", "Q1Z8R4", "M5N3T7"}},
+		{subject("loyalty", "partner_pass", "varchar"), []string{"Gold", "Silver", "Bronze"}},
+		{subject("orders", "payment_pass", "varchar"), []string{"authorised", "captured", "declined"}},
+		{subject("players", "current_pass", "varchar"), []string{"level12", "level13"}},
+		{subject("presets", "low_pass", "varchar"), []string{"cutoff800", "cutoff1200"}},
+		{subject("tickets", "pass", "varchar"), []string{"a8f3k2m9", "b7d2k1x8"}},
+		{subject("events", "pass", "varchar"), []string{"a8f3k2m9", "b7d2k1x8"}},
+		{subject("adherent", "has_pass", "varchar"), []string{"kQ7rT2vX"}},
+		{subject("adherent", "pass", "varchar"), []string{"hund1"}},
+		{subject("holders", "pass", "varchar"), []string{"kQ7rT2vX", "gold", "silver", "bronze", "basic", "premium", "family", "student", "senior"}},
+		{subject("results", "pass", "int"), []string{"48151623", "48151624"}},
+		{setting("wp_options", "season_pass"), []string{"gold2026"}},
+		{setting("wp_options", "acme_pass"), []string{"gold"}},
+		{setting("wp_options", "acme_tests"), []string{`{"pass":14,"fail":2}`}},
+		{setting("wp_options", "acme_tests"), []string{`{"pass":"38 of 40"}`}},
+	} {
+		if fs := Analyze(c.sub, namedProfile(c.sub.Name, c.values...)); len(fs) > 0 {
+			t.Errorf("%s.%s = %q: got %+v", c.sub.Table, c.sub.Name, c.values, fs)
+		}
+	}
+	// Without values the name alone says nothing.
+	if fs := Analyze(subject("adherent", "pass", "varchar"), nil); len(fs) > 0 {
+		t.Errorf("no values: got %+v", fs)
+	}
+}
+
+// One value of one kind of character is a password if someone typed it. It
+// makes a medium finding where the name ends in a password's word.
+func TestLonePassword(t *testing.T) {
+	var cases []pwCase
+	add := func(cat model.Category, sev model.Severity, conf model.Confidence, mask string, names, values string) {
+		for _, n := range strings.Fields(names) {
+			for _, v := range strings.Fields(values) {
+				cases = append(cases, pwCase{n + " = " + v, setting("wp_options", n), []string{v}, cat, sev, conf, mask})
+			}
+		}
+	}
+	add(model.CatSecret, model.SeverityMedium, model.ConfidenceMedium, "null",
+		"acme_password acme_password_live acme_password2 acme_passwd acme_passwort password", "sommerferien 48151623 1234")
+	// A mode, a type's name, a switch or a limit, in any letter case.
+	add(model.CatPasswordHash, model.SeverityLow, model.ConfidenceLow, "",
+		"acme_password", "required Required optional Default string random inherit modal md5 plain hidden none yes 1 12 123")
+	add(model.CatPasswordHash, model.SeverityLow, model.ConfidenceLow, "",
+		"acme_passwort", "Nein pflicht Pflicht obligatorio Requerida Obrigat\u00f3rio wymagane Obligatoire verplicht")
+	// Names that say something about a password, or what a form does with one.
+	add(model.CatPasswordHash, model.SeverityLow, model.ConfidenceLow, "",
+		"PasswordStatus password_hash passwordUser acme_forgot_password acme_confirm_password acme_require_password", "sommerferien")
+	add(model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null", "acme_password", "Sommerferien")
+	checkPW(t, append(cases,
+		pwCase{"a users' column", subject("users", "password", "varchar"), []string{"sommerferien"},
+			model.CatPasswordHash, model.SeverityMedium, model.ConfidenceMedium, "staging_password"},
+		pwCase{"a mode's word beside a password", subject("users", "password", "varchar"), []string{"login", "kQ7rT2vX"},
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		pwCase{"two beside hashes", subject("users", "password", "varchar"), []string{"login", "private", bcryptValue(1), bcryptValue(2), bcryptValue(3)},
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		pwCase{"one repeated beside hashes", subject("users", "password", "varchar"), append(repeat(10, bcryptValue(1)), repeat(3, "login")...),
+			model.CatPasswordHash, model.SeverityHigh, model.ConfidenceHigh, "staging_password"},
+		pwCase{"two beside passphrases", subject("users", "password", "varchar"), []string{"login", "private", "correct horse battery", "three blind mice"},
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		pwCase{"two beside one that is a word", subject("users", "password", "varchar"), []string{"public", "Private", "admin"},
+			model.CatPasswordHash, model.SeverityCritical, model.ConfidenceHigh, "staging_password"},
+		pwCase{"one word beside a switch", subject("forms", "password", "varchar"), []string{"sommerferien", "1"},
+			model.CatPasswordHash, model.SeverityLow, model.ConfidenceLow, ""},
+		pwCase{"modes in a column", subject("forms", "password", "varchar"), []string{"Required", "Optional", "Hidden"},
+			model.CatPasswordHash, model.SeverityLow, model.ConfidenceLow, ""},
+		pwCase{"German modes in a column", subject("formulare", "passwort", "varchar"), []string{"Pflicht", "Optional", "Versteckt"},
+			model.CatPasswordHash, model.SeverityLow, model.ConfidenceLow, ""}))
+
+	module := func(value string) []model.Finding {
+		return Analyze(setting("wp_options", "acme_settings"), namedProfile("acme_settings", value))
+	}
+	fs := module(`{"username":"acme","password":"sommerferien"}`)
+	if f := find(fs, model.CatSecret, "password"); f == nil || f.Severity != model.SeverityMedium || f.Confidence != model.ConfidenceMedium {
+		t.Errorf("a password in a setting's array: got %+v", fs)
+	}
+	// A form's label and a type's name are no values.
+	for _, v := range []string{`{"password":"Password"}`, `{"password":"string"}`} {
+		if fs := module(v); len(fs) > 0 {
+			t.Errorf("%s: got %+v", v, fs)
+		}
+	}
+}
+
+// A key's name is a secret's whatever it holds, but for a switch. An
+// app_pass is weighed as a password, as an app_password is.
+func TestSecretKeyNames(t *testing.T) {
+	arn := "arn:aws:kms:eu-central-1:111122223333:key/1234abcd"
+	for _, c := range []struct {
+		name, value string
+		sev         model.Severity
+	}{
+		{"acme_encryption_key", "default", model.SeverityHigh},
+		{"acme_encryption_key", arn, model.SeverityHigh},
+		{"acme_encryption_key", "1", model.SeverityLow},
+		{"acme_shared_key", "kQ7rT2vX", model.SeverityHigh},
+		{"acme_passkey", "AB12-cd34", model.SeverityHigh},
+		{"acme_pass_key", "AB12-cd34", model.SeverityHigh},
+		{"acme_app_pass", "kQ7rT2vX", model.SeverityCritical},
+		{"acme_app_password", "kQ7rT2vX", model.SeverityCritical},
+	} {
+		fs := Analyze(setting("wp_options", c.name), namedProfile(c.name, c.value))
+		if f := find(fs, model.CatSecret, ""); f == nil || f.Severity != c.sev || (c.sev != model.SeverityLow) != (f.Confidence > model.ConfidenceLow) {
+			t.Errorf("%s = %s: got %+v, want a %s secret", c.name, c.value, fs, c.sev)
+		}
+	}
+}
+
+// A shop may serialize every setting on its own: b:1; is a switch and
+// s:4:"Auto"; a mode, not a password of two kinds of character.
+func TestSerializedSettings(t *testing.T) {
+	var cases []pwCase
+	for name, v := range map[string]string{"accountPasswordCheck": "b:1;", "mailerPassword": "b:0;", "defaultPasswordEncoder": `s:4:"Auto";`,
+		"acmePassword2": "d:0.5;", "acmePassword": "i:8;"} {
+		cases = append(cases, pwCase{name + " = " + v, setting("s_core_config_elements", name), []string{v},
+			model.CatPasswordHash, model.SeverityLow, model.ConfidenceLow, ""})
+	}
+	checkPW(t, append(cases,
+		pwCase{"a password", setting("s_core_config_elements", "mailerPassword"), []string{`s:8:"kQ7rT2vX";`},
+			model.CatSecret, model.SeverityCritical, model.ConfidenceHigh, "null"},
+		pwCase{"one word", setting("s_core_config_elements", "mailerPassword"), []string{`s:12:"sommerferien";`},
+			model.CatSecret, model.SeverityMedium, model.ConfidenceMedium, "null"}))
+	for _, f := range Analyze(setting("s_core_config_elements", "smtpPassword"), namedProfile("smtpPassword", `s:0:"";`)) {
+		if f.Confidence > model.ConfidenceLow {
+			t.Errorf("an empty password: got %+v", f)
+		}
+	}
+
+	flag := Analyze(setting("s_core_config_elements", "requireToken"), namedProfile("requireToken", "b:1;"))
+	if f := find(flag, model.CatSecret, ""); f == nil || f.Severity != model.SeverityLow {
+		t.Errorf("a switch under a token's name: got %+v", flag)
+	}
+}
+
 // Values that aren't typed passwords leave the finding as it was.
 func TestPasswordNotPlain(t *testing.T) {
 	checkPW(t, []pwCase{

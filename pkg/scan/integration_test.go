@@ -849,11 +849,14 @@ func TestNumberColumns(t *testing.T) {
 		"DROP DATABASE IF EXISTS `" + database + "`",
 		"CREATE DATABASE `" + database + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
 		"CREATE TABLE " + q + "members (id int NOT NULL AUTO_INCREMENT PRIMARY KEY, zip int unsigned, account_number bigint, " +
-			"imei bigint unsigned, last_ip int unsigned, mobile bigint) ENGINE=InnoDB",
+			"imei bigint unsigned, last_ip int unsigned, mobile bigint, UNIQUE KEY (mobile)) ENGINE=InnoDB",
 		"INSERT INTO " + q + "members (zip, account_number, imei, last_ip, mobile) VALUES " +
 			"(10115, 12345678901, 356938035643809, 3232235777, 12125550101), " +
 			"(8542, 98765432109, 490154203237518, 167772161, 12125550102), " +
 			"(30001, 11223344556, 352099001761481, 2886729729, 12125550103)",
+		"CREATE TABLE " + q + "calls (id int NOT NULL AUTO_INCREMENT PRIMARY KEY, subscriber bigint, " +
+			"FOREIGN KEY (subscriber) REFERENCES members (mobile)) ENGINE=InnoDB",
+		"INSERT INTO " + q + "calls (subscriber) VALUES (12125550101), (12125550102), (12125550103)",
 	} {
 		if _, err := admin.ExecContext(ctx, s); err != nil {
 			t.Fatalf("build the table: %v", err)
@@ -917,7 +920,63 @@ func TestNumberColumns(t *testing.T) {
 			t.Errorf("the markdown report has %d rows for members.%s", rows, c.column)
 		}
 	}
+	// The other end of the phone's link takes its mask.
+	if line := configTable(outputs["yml"], "calls"); !strings.Contains(line, "\n      subscriber: fake_phone  # ") {
+		t.Errorf("the starter config's calls: %q", line)
+	}
 	checkConfigTables(t, outputs["yml"])
+}
+
+// TestTextLinks: a scan of a server writes one mask at both ends of a foreign
+// key between two text columns: hash for an API key, which null and hash would
+// part, the one fake that fits both ends for email addresses in a column named
+// for logins, and keep for a lookup table's codes. So it does for a key in
+// bytes, where both ends hold the same length of a hash.
+func TestTextLinks(t *testing.T) {
+	admin, adminCfg := testServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	const database = "prodmask_fixture_textlinks"
+	q := "`" + database + "`."
+	key := func(n string) string { return "'sk_" + "live_" + "4eC39HqLyjWDarjtT1zdp7" + n + "'" }
+	for _, s := range []string{
+		"DROP DATABASE IF EXISTS `" + database + "`",
+		"CREATE DATABASE `" + database + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+		"CREATE TABLE " + q + "clients (token varchar(120) NOT NULL PRIMARY KEY, label varchar(20)) ENGINE=InnoDB",
+		"CREATE TABLE " + q + "calls (id int NOT NULL PRIMARY KEY, token varchar(120), FOREIGN KEY (token) REFERENCES " + q + "clients (token)) ENGINE=InnoDB",
+		"CREATE TABLE " + q + "accounts (login varchar(190) NOT NULL PRIMARY KEY, label varchar(20)) ENGINE=InnoDB",
+		"CREATE TABLE " + q + "visits (id int NOT NULL PRIMARY KEY, user_email varchar(190), FOREIGN KEY (user_email) REFERENCES " + q + "accounts (login)) ENGINE=InnoDB",
+		"CREATE TABLE " + q + "countries (code char(2) NOT NULL PRIMARY KEY, label varchar(20)) ENGINE=InnoDB",
+		"CREATE TABLE " + q + "customers (id int NOT NULL PRIMARY KEY, country_code char(2), FOREIGN KEY (country_code) REFERENCES " + q + "countries (code)) ENGINE=InnoDB",
+		"CREATE TABLE " + q + "apps (api_token varbinary(64) NOT NULL PRIMARY KEY, label varchar(20)) ENGINE=InnoDB",
+		"CREATE TABLE " + q + "runs (id int NOT NULL PRIMARY KEY, api_token varbinary(64), FOREIGN KEY (api_token) REFERENCES " + q + "apps (api_token)) ENGINE=InnoDB",
+		"CREATE TABLE " + q + "jobs (id int NOT NULL PRIMARY KEY, api_token varbinary(32), FOREIGN KEY (api_token) REFERENCES " + q + "apps (api_token)) ENGINE=InnoDB",
+		"INSERT INTO " + q + "clients (token) VALUES (" + key("01") + "), (" + key("02") + "), (" + key("03") + ")",
+		"INSERT INTO " + q + "calls VALUES (1, " + key("01") + "), (2, " + key("02") + "), (3, " + key("03") + ")",
+		"INSERT INTO " + q + "accounts (login) VALUES ('ada@mailbox1.net'), ('ben@mailbox2.net'), ('cleo@mailbox3.net')",
+		"INSERT INTO " + q + "visits VALUES (1, 'ada@mailbox1.net'), (2, 'ben@mailbox2.net'), (3, 'cleo@mailbox3.net')",
+		"INSERT INTO " + q + "countries (code) VALUES ('GR'), ('DE'), ('FR')",
+		"INSERT INTO " + q + "customers VALUES (1, 'GR'), (2, 'DE'), (3, 'FR')",
+		"INSERT INTO " + q + "apps (api_token) VALUES (" + key("01") + "), (" + key("02") + "), (" + key("03") + ")",
+		"INSERT INTO " + q + "runs VALUES (1, " + key("01") + "), (2, " + key("02") + "), (3, " + key("03") + ")",
+		"INSERT INTO " + q + "jobs VALUES (1, " + key("01") + "), (2, " + key("02") + "), (3, " + key("03") + ")",
+	} {
+		if _, err := admin.ExecContext(ctx, s); err != nil {
+			t.Fatalf("build the tables: %v", err)
+		}
+	}
+	yml := render(t, runScan(ctx, t, openScan(ctx, t, adminCfg, database), "auto"))["yml"]
+	for _, c := range []struct{ table, column, mask string }{
+		{"clients", "token", "hash"}, {"calls", "token", "hash"},
+		{"accounts", "login", "fake_email"}, {"visits", "user_email", "fake_email"},
+		{"countries", "code", "keep"}, {"customers", "country_code", "keep"},
+		{"apps", "api_token", "hash"}, {"runs", "api_token", "hash"}, {"jobs", "api_token", `"null"`},
+	} {
+		if section := configTable(yml, c.table); !strings.Contains(section, "\n      "+c.column+": "+c.mask+"  # ") {
+			t.Errorf("the starter config's %s.%s isn't %s: %q", c.table, c.column, c.mask, section)
+		}
+	}
+	checkConfigTables(t, yml)
 }
 
 // configTable returns one table's section of a starter config.
@@ -1156,7 +1215,6 @@ func checkSampled(t *testing.T, res *model.Result) {
 		switch {
 		case strings.Contains(w, "were sampled, not listed"):
 			sampled++
-		case strings.Contains(w, "no index on option_name"): // the unindexed copy skips the settings checks
 		case !strings.Contains(w, "scan user can change"):
 			t.Errorf("unexpected warning: %s", w)
 		}

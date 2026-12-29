@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ProdMask/ProdMask/pkg/detect"
 	"github.com/ProdMask/ProdMask/pkg/model"
 )
 
@@ -80,6 +81,58 @@ func TestWrite(t *testing.T) {
 	}
 	if strings.Contains(out, "orders.user_id") {
 		t.Error("declared foreign keys belong to the schema, not the config")
+	}
+}
+
+// TestWriteFoundPasswords: what the scan finds under a module's password
+// becomes a live rule.
+func TestWriteFoundPasswords(t *testing.T) {
+	res := &model.Result{Version: "test", Database: "shop", GeneratedAt: time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)}
+	keys := []string{"acme_password", "acme_soap_pass", "acme_passwort", "sms/general/pass", "acme_encryption_key", "acs_pass"}
+	for _, key := range keys {
+		p := detect.NewProfileNamed(key)
+		v := "Xy9pQr2mWz"
+		if key == "acme_password" {
+			v = "sommerferien" // one word
+		}
+		p.Add(v)
+		res.Findings = append(res.Findings, detect.Analyze(detect.Subject{Table: "core_config_data", Column: "value", MetaKey: key, Name: key,
+			Context: detect.Tokens("core_config_data"), Sampled: true, Setting: true}, p)...)
+	}
+	var b bytes.Buffer
+	if err := Write(&b, res); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	checkTables(t, out)
+	for _, key := range keys {
+		if want := "\n      " + key + ": \"null\"  # secret, key or token, "; !strings.Contains(out, want) {
+			t.Errorf("config is missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestWriteSecretColumn: the rule of a JSON column named for its secrets
+// stands above those of the fields inside it.
+func TestWriteSecretColumn(t *testing.T) {
+	p := detect.NewProfileNamed("credentials")
+	p.Add(`{"password":"Xy9pQr2mWz","pin":"4815"}`)
+	res := &model.Result{Version: "test", Database: "shop", GeneratedAt: time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC),
+		Findings: detect.Analyze(detect.Subject{Table: "acme_accounts", Column: "credentials", Name: "credentials", DataType: "json",
+			Context: detect.Tokens("acme_accounts"), Sampled: true}, p)}
+	var b bytes.Buffer
+	if err := Write(&b, res); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	checkTables(t, out)
+	want := `
+      credentials:
+        mask: "null"  # secret, key or token, medium confidence
+        paths:
+          password: "null"  # secret, key or token, high confidence`
+	if !strings.Contains(out, want) {
+		t.Errorf("config is missing %s\nin:\n%s", want, out)
 	}
 }
 
@@ -158,6 +211,70 @@ func TestWriteProChooses(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("config is missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// TestWriteFormatSecrets: one key in one page, or one webhook in one widget, is
+// a finding whose rule would empty that column, setting or path in every row, so
+// its line is commented out, with words of its own on a path the scan cut. Any
+// other reason for a rule there keeps its live line.
+func TestWriteFormatSecrets(t *testing.T) {
+	const itself = "prodmask Pro clears the secret itself; leave this line commented\n"
+	const leave = "; the scan's paths end at this depth, so a rule would empty everything below it; " + itself
+	const others = "; at least one value holds one, and a rule would change every value; " + itself
+	const cut, above = "[].elements[].elements[].elements[].elements", "[].elements[].elements[].elements[]"
+	at := func(table, path, source string, cat model.Category, sev model.Severity, mask string) model.Finding {
+		return model.Finding{Table: table, Column: "layout", Path: path, Category: cat, Severity: sev,
+			Confidence: model.ConfidenceHigh, Mask: mask, Source: source}
+	}
+	res := &model.Result{Version: "test", Database: "shop", GeneratedAt: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC),
+		Findings: []model.Finding{
+			at("pages", cut, "value", model.CatSecret, model.SeverityCritical, "null"),
+			at("pages", above, "value", model.CatSecret, model.SeverityCritical, "null"),
+			at("named", cut, "name+value", model.CatSecret, model.SeverityCritical, "null"),
+			at("mails", cut, "value", model.CatEmail, model.SeverityHigh, "fake_email"),
+			at("mails", cut, "value", model.CatSecret, model.SeverityCritical, "null"),
+			at("alone", cut, "value", model.CatSecret, model.SeverityCritical, "null"),
+			// Where page builders keep their pages.
+			{Table: "wp_postmeta", Column: "meta_value", MetaKey: "_elementor_data", Path: cut, Category: model.CatSecret,
+				Severity: model.SeverityCritical, Confidence: model.ConfidenceHigh, Mask: "null", Source: "value"},
+			// A map's key in one page, one in a setting, and one beside addresses.
+			at("posts", "", "value", model.CatSecret, model.SeverityCritical, "null"),
+			{Table: "wp_options", Column: "option_value", MetaKey: "widget_text", Category: model.CatSecret,
+				Severity: model.SeverityCritical, Confidence: model.ConfidenceHigh, Mask: "null", Source: "value"},
+			at("logs", "", "value", model.CatEmail, model.SeverityHigh, "fake_email"),
+			at("logs", "", "value", model.CatSecret, model.SeverityCritical, "null"),
+			at("tokens", "", "name+value", model.CatSecret, model.SeverityCritical, "null"),
+			at("payers", "", "value", model.CatPaymentToken, model.SeverityHigh, "null"),
+		}}
+	var b bytes.Buffer
+	if err := Write(&b, res); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	checkTables(t, out)
+	secret := model.CatSecret.Label() + ", high confidence"
+	for _, want := range []string{
+		"  pages:\n    columns:\n      layout:\n        paths:\n" +
+			"          # \"" + above + "\": \"null\"  # " + secret + others +
+			"          # \"" + cut + "\": \"null\"  # " + secret + leave,
+		"  named:\n    columns:\n      layout:\n        paths:\n          \"" + cut + "\": \"null\"  # " + secret + "\n",
+		"\n          \"" + cut + "\": fake_email  # email address, high confidence; also " + model.CatSecret.Label() + "\n",
+		// prodmask Pro reads a paths: with nothing live under it as no rule.
+		"  alone:\n    columns:\n      layout:\n        paths:\n          # \"" + cut + "\": \"null\"  # " + secret + leave,
+		"      _elementor_data:\n        paths:\n          # \"" + cut + "\": \"null\"  # " + secret + leave,
+		"  posts:\n    columns:\n      # layout: \"null\"  # " + secret + others,
+		"      # widget_text: \"null\"  # " + secret + others,
+		"  logs:\n    columns:\n      layout: fake_email  # email address, high confidence; also " + model.CatSecret.Label() + "\n",
+		"  tokens:\n    columns:\n      layout: \"null\"  # " + secret + "\n",
+		"  payers:\n    columns:\n      layout: \"null\"  # " + model.CatPaymentToken.Label() + ", high confidence\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("config is missing %q:\n%s", want, out)
+		}
+	}
+	if n, m := strings.Count(out, leave), strings.Count(out, others); n != 3 || m != 3 {
+		t.Errorf("%d and %d lines tell the reader to leave them, not 3 and 3:\n%s", n, m, out)
 	}
 }
 
@@ -253,6 +370,35 @@ func TestWriteKeyPatterns(t *testing.T) {
 	}
 	if strings.Contains(out, "key_column: option_value") || strings.Contains(out, "value_column: meta_key") {
 		t.Errorf("a key-name finding was taken for the value column:\n%s", out)
+	}
+}
+
+// TestWriteAlike: between two findings that are alike, the category decides the
+// mask, not the order they come in.
+func TestWriteAlike(t *testing.T) {
+	name := model.Finding{Table: "users", Column: "who", Category: model.CatPersonName, Severity: model.SeverityMedium,
+		Confidence: model.ConfidenceMedium, Mask: "fake_name"}
+	login := name
+	login.Category, login.Mask = model.CatUsername, "fake_username"
+	for _, found := range [][]model.Finding{{name, login}, {login, name}} {
+		var b bytes.Buffer
+		if err := Write(&b, &model.Result{Findings: found}); err != nil {
+			t.Fatal(err)
+		}
+		if want := "      who: fake_name  # person name, medium confidence; also username\n"; !strings.Contains(b.String(), want) {
+			t.Errorf("no line %q in\n%s", want, b.String())
+		}
+	}
+	// The surer of two equally severe ones is written, whatever its category.
+	login.Confidence = model.ConfidenceHigh
+	for _, found := range [][]model.Finding{{name, login}, {login, name}} {
+		var b bytes.Buffer
+		if err := Write(&b, &model.Result{Findings: found}); err != nil {
+			t.Fatal(err)
+		}
+		if want := "      who: fake_username  # username, high confidence; also person name\n"; !strings.Contains(b.String(), want) {
+			t.Errorf("no line %q in\n%s", want, b.String())
+		}
 	}
 }
 

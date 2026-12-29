@@ -5,12 +5,14 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
 	reEmail = regexp.MustCompile(`^[A-Za-z0-9.!#$%&'*+/=?^_-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$`)
-	// Looser, for finding addresses inside text.
-	reEmailIn = regexp.MustCompile(`[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,24})\b`)
+	// Looser, for finding addresses inside text: emailsIn reads the matches. A
+	// _ can come right after one, though \b counts it as a letter.
+	reEmailIn = regexp.MustCompile(`[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,24})(?:\b|_)`)
 	reIPv4In  = regexp.MustCompile(`\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b`)
 	reCardIn  = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
 	// A country code, with or without an area code in parentheses, or an area
@@ -31,6 +33,10 @@ var (
 
 // File extensions that follow an @ in image names like logo@2x.png.
 var notTLD = words("png jpg jpeg gif svg webp avif bmp ico tif tiff css js mjs map json xml txt pdf zip gz mp4 webm mov woff woff2 ttf")
+
+// What stands before a file's extension and isn't an address's end either, as in
+// htmx@latest.min.js and backup@db.server.tar.gz.
+var beforeExtension = words("min dist umd esm tar sql")
 
 // IsEmail reports whether s is one email address.
 func IsEmail(s string) bool {
@@ -104,12 +110,26 @@ func localIP(s string) bool {
 }
 
 func containsEmail(s string) bool {
-	for _, m := range reEmailIn.FindAllStringSubmatch(s, 8) {
-		if !notTLD[strings.ToLower(m[1])] {
-			return true
+	return len(emailsIn(s, 8)) > 0
+}
+
+// emailsIn returns where the addresses among a text's first n matches start and
+// end, or among all of them for -1. A file can be named after one, as in
+// jane@example.com.pdf: then it ends before the extension. In logo@2x.png and
+// pkg@1.2.0.min.js, the @ comes before an image's scale or a version.
+func emailsIn(s string, n int) (out [][2]int) {
+	for _, m := range reEmailIn.FindAllStringSubmatchIndex(s, n) {
+		a, b := m[0], m[3]
+		if notTLD[strings.ToLower(s[m[2]:b])] {
+			b = m[2] - 1
+			if isDigitASCII(s[a+strings.IndexByte(s[a:b], '@')+1]) || !IsEmail(s[a:b]) ||
+				beforeExtension[strings.ToLower(s[strings.LastIndexByte(s[:b], '.')+1:b])] {
+				continue
+			}
 		}
+		out = append(out, [2]int{a, b})
 	}
-	return false
+	return out
 }
 
 // phoneShape reports whether s looks like a phone number. strict means the
@@ -210,6 +230,28 @@ func containsIP(s string) bool {
 	return false
 }
 
+// addressLike reports whether t is more than the name of a country, a region or
+// a gender: longer than any of them, or three words or more with a number among
+// them, as an address has. A few places are named so, as Argentina's 25 de Mayo.
+func addressLike(t string) bool {
+	if utf8.RuneCountInString(t) > 60 {
+		return true
+	}
+	words, number := 0, false
+	for w := range strings.FieldsFuncSeq(t, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+		if !strings.ContainsFunc(w, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) {
+			words, number = 0, false // 840 - United States: a code and a name
+			continue
+		}
+		words++
+		number = number || isDigitASCII(w[0])
+		if words >= 3 && number {
+			return true
+		}
+	}
+	return false
+}
+
 // isIBAN checks the shape of an IBAN and its mod-97 checksum.
 func isIBAN(s string) bool {
 	s = strings.ToUpper(strings.ReplaceAll(s, " ", ""))
@@ -246,7 +288,9 @@ var testCards = words("4242424242424242 4000056655665556 4111111111111111 401288
 
 // cardNumber reports whether s is a payment card number: 13 to 19 digits
 // (spaces and dashes allowed), a valid Luhn checksum and a known card
-// network prefix. test reports a published test number.
+// network prefix, and not a product's barcode (ean13). Only digits written
+// together count as a barcode: a card's number is often written in groups.
+// test reports a published test number.
 func cardNumber(s string) (ok, test bool) {
 	var d []byte
 	for i := 0; i < len(s); i++ {
@@ -258,10 +302,22 @@ func cardNumber(s string) (ok, test bool) {
 			return false, false
 		}
 	}
-	if len(d) < 13 || len(d) > 19 || allSame(d) || !luhn(d) || !cardNetwork(d) {
+	if len(d) < 13 || len(d) > 19 || allSame(d) || !luhn(d) || !cardNetwork(d) || len(d) == len(s) && ean13(d) {
 		return false, false
 	}
 	return true, testCards[string(d)]
+}
+
+// ean13 reports whether a number is a product's barcode: 13 digits, the last
+// one the check digit of the twelve before it. A tenth of the barcodes that
+// start with 4, such as Germany's and Japan's, would otherwise read as one of
+// Visa's old 13-digit cards.
+func ean13(d []byte) bool {
+	sum := 0
+	for i, c := range d {
+		sum += int(c-'0') * (1 + 2*(i%2))
+	}
+	return len(d) == 13 && sum%10 == 0
 }
 
 func containsCard(s string) bool {

@@ -27,6 +27,7 @@ const (
 	pwDES                      // 13 crypt characters
 	pwOther                    // other hash shapes
 	pwShortHex                 // 16 to 31 hex digits and nothing else
+	pwMode                     // a word that settings use for a mode, a type or a strength
 	pwKinds
 )
 
@@ -46,6 +47,14 @@ var (
 	reYMD           = regexp.MustCompile(`^(?:19|20)\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$`)
 	reDigitsOnly    = regexp.MustCompile(`^\d+$`)
 	reNumberList    = regexp.MustCompile(`^[\d\s.,:;/+-]+$`)
+	// Small letters and digits in groups, as a slug, a version, a file's
+	// name or a UUID has them: 3-day-pass, v1.2.3, gold.png.
+	reGroups = regexp.MustCompile(`^[a-z0-9]+(?:[-_.][a-z0-9]+)+$`)
+	// A number with its unit: 30days.
+	rePeriod = regexp.MustCompile(`(?i)^\d+(?:(?:sec(?:ond)?|min(?:ute)?|hour|day|week|month|year)s?|k?hz)$`)
+	// One PHP-serialized switch, number or text, as some shops store every
+	// setting: b:1; i:60; d:0.5; s:4:"Auto";.
+	reSerialized = regexp.MustCompile(`(?s)^(?:[bid]:([-+.\dE]+)|s:\d+:"(.*)");$`)
 )
 
 var (
@@ -55,6 +64,29 @@ var (
 	algoWords   = words("md5 sha1 sha256 sha512 bcrypt argon2 argon2i argon2id pbkdf2 scrypt crypt des blowfish phpass " +
 		"ssha plain plaintext cleartext hashed encrypted")
 	redactWords = words("redacted filtered hidden removed masked censored")
+	// Words a setting named for a password holds where it says how one is
+	// asked for, shown or typed: a mode, a type's name, a strength. People
+	// choose some of them as passwords too.
+	modeWords = words("string text varchar char int integer bool boolean number object array type required optional default " +
+		"auto automatic manual visible show hide always never both any all strong medium weak simple complex normal " +
+		"custom random generated generate input field description properties basic digest bearer ntlm kerberos " +
+		"empty undefined unset unknown missing inherit todo modal popup prompt inline session browser email username login match " +
+		"checkout global local parent legacy native internal external expired reset private public " +
+		// The same in German, Spanish, Portuguese, Polish, French and Dutch.
+		"nein aktiv inaktiv pflicht pflichtfeld erforderlich versteckt keine " +
+		"obligatorio obligatoria requerido requerida opcional oculto oculta ninguno ninguna activo activa inactivo inactiva " +
+		"obrigatorio obrigat\u00f3rio obrigatoria obrigat\u00f3ria nenhum nenhuma ativo ativa inativo inativa " +
+		"wymagane opcjonalne ukryte brak aktywne nieaktywne obligatoire requis facultatif optionnel aucun aucune actif inactif " +
+		"verplicht vereist optioneel verborgen geen actief inactief")
+	// Words before a password's that say what a form or a page does with one.
+	pwFormWords = words("forgot forgotten lost confirm repeat require protect ask remember save")
+	// Words that may follow pass in a password's name: pass_crypted. The
+	// number in pass_md5 is a word of its own.
+	passTail = words("crypted crypt encrypted enc md sha temp temporary old new")
+	// A filter's pass, and a game's.
+	passOther = words("low high band current")
+	// Words that say which account a password is for, after its name.
+	pwAccountWords = words("live prod production test sandbox staging dev")
 	// Schemes that mark the rest of a value as plain text, or as text
 	// encrypted with a key the app holds.
 	plainSchemes      = words("plain clear cleartext noop")
@@ -108,6 +140,8 @@ func (p *Profile) pwClassBare(t string) (kind pwKind, format string) {
 		return pwDES, ""
 	case p.notTyped(t):
 		return pwNone, ""
+	case modeWords[strings.ToLower(t)]:
+		return pwMode, ""
 	case reDigitsOnly.MatchString(t):
 		if len(t) < 4 || len(t) > 12 || (len(t) == 10 && t[0] == '1') || reYMD.MatchString(t) {
 			return pwNone, "" // too short or long for a PIN, a Unix time or a YYYYMMDD date
@@ -207,15 +241,35 @@ func charKinds(t string) int {
 // maxPWMarks caps how many distinct one-kind tokens a profile tells apart.
 const maxPWMarks = 512
 
+// looksTyped reports whether a value looks like a password whatever it is
+// stored under: six characters or more, a small letter and a digit among
+// them. A ticket's code (X7K2-P9) has no small letter, and Premium no digit.
+func looksTyped(t string) bool {
+	return len(t) >= 6 && strings.ContainsFunc(t, unicode.IsLower) && strings.ContainsFunc(t, unicode.IsDigit) &&
+		!reGroups.MatchString(t) && !rePeriod.MatchString(t)
+}
+
+// unwrapScalar returns the text a PHP-serialized switch, number or text
+// holds, and any other value as it is.
+func unwrapScalar(t string) string {
+	if m := reSerialized.FindStringSubmatch(t); m != nil {
+		return m[1] + m[2]
+	}
+	return t
+}
+
 // addPassword counts a value for password judgements.
 func (p *Profile) addPassword(t string) {
 	kind, format := p.pwClass(t)
+	if (kind == pwToken || kind == pwDES || kind == pwShortHex) && looksTyped(t) {
+		p.pwTyped++
+	}
 	mixed := 0
 	if charKinds(t) >= 2 {
 		mixed = 1
 	}
 	p.pw[kind][mixed]++
-	if kind == pwToken && mixed == 0 {
+	if (kind == pwToken || kind == pwMode) && mixed == 0 {
 		h := fnv.New64a()
 		h.Write([]byte(t))
 		k := h.Sum64()
@@ -247,14 +301,52 @@ func (p *Profile) pwRepeats() int {
 	return n
 }
 
+// matchOrPass is MatchName, but in a name that ends in pass another kind's word
+// decides only where the values don't look like passwords (passByValues):
+// facebook_pass holds one, and no page's address.
+func matchOrPass(tokens, ctx []string, tc, passTC typeClass, p *Profile) *NameMatch {
+	nm := MatchName(tokens, ctx, tc)
+	if nm == nil || nm.Category != model.CatSecret && nm.Category != model.CatPasswordHash {
+		if pass := passByValues(tokens, ctx, passTC, p); pass != nil {
+			return pass
+		}
+	}
+	return nm
+}
+
+// passByValues matches a name that ends in pass where no password's rule knows
+// it, as adherent.pass and phenix_pass: their tables don't say people, and a
+// pass can be a ticket or a mountain's. So the values decide: at least a quarter
+// of them must be hashes, or look typed as passwords. Of the passwords
+// people choose, fewer than half have both a letter and a digit.
+func passByValues(tokens, ctx []string, tc typeClass, p *Profile) *NameMatch {
+	i := len(tokens)
+	for i > 0 && (isDigits(tokens[i-1]) || passTail[tokens[i-1]]) {
+		i--
+	}
+	if i == 0 || tokens[i-1] != "pass" || tc&(tStr|tBin) == 0 || p == nil ||
+		anyIn(tokens, globalExclude) || anyIn(tokens, passNotWords) || anyIn(tokens, passOther) || anyIn(ctx, ticketWords) {
+		return nil
+	}
+	n := p.pwTyped
+	for _, k := range []pwKind{pwNamed, pwHexDigest, pwB64Digest, pwOther} {
+		n += p.pw[k][0] + p.pw[k][1]
+	}
+	if ratio(n, p.NonEmpty) < 0.25 {
+		return nil
+	}
+	return &NameMatch{Category: model.CatPasswordHash, Words: "pass", Password: true}
+}
+
 // Words that say whose password a name holds. A service word makes it a
 // credential for another system, which can't log in with a hash; a name
 // made only of password, people and login words is a user's own.
 var (
 	pwServiceWords = words("smtp mail email imap pop ftp sftp ssh db database datasource proxy api ldap")
-	pwOwnWords     = words("password passwords pass hash hashed encrypted account accounts login")
-	pwLoginTable   = words("account accounts login logins")
-	pwTestWords    = words("sandbox test testmode demo")
+	pwOwnWords     = words("password passwords pass passwort kennwort contrasena contrase\u00f1a senha haslo has\u0142o motdepasse " +
+		"wachtwoord hash hashed encrypted crypted account accounts login")
+	pwLoginTable = words("account accounts login logins")
+	pwTestWords  = words("sandbox test testmode demo")
 )
 
 type pwOwner int
@@ -274,12 +366,29 @@ func passwordOwner(tokens []string, st state) pwOwner {
 		(anyIn(st.table, pwServiceWords) && !anyIn(st.table, peopleWords) && !anyIn(st.table, pwLoginTable)) {
 		return pwService
 	}
-	for _, t := range tokens {
-		if !pwOwnWords[t] && !peopleWords[t] && !isDigits(t) {
+	for i := 0; i < len(tokens); i++ {
+		// mot and de belong to a password's name only together with passe:
+		// password_de is a German label's.
+		if t := tokens[i:]; len(t) >= 3 && t[0] == "mot" && t[1] == "de" && t[2] == "passe" {
+			i += 2
+			continue
+		}
+		if t := tokens[i]; !pwOwnWords[t] && !peopleWords[t] && !isDigits(t) {
 			return pwOtherOwner
 		}
 	}
 	return pwOwn
+}
+
+// endsInPassword reports whether a name's last word says password, past a
+// number or a word that says which account: acme_password, password_live,
+// password2. forgot_password names what a form does.
+func endsInPassword(tokens []string) bool {
+	i := len(tokens) - 1
+	for i > 0 && (isDigits(tokens[i]) || pwAccountWords[tokens[i]]) {
+		i--
+	}
+	return i >= 0 && passwordWords(tokens[i:i+1]) && !anyIn(tokens[:i], pwFormWords)
 }
 
 // judgePassword judges a name that says a password is stored here, with no
@@ -290,6 +399,7 @@ func passwordOwner(tokens []string, st state) pwOwner {
 // for a secret's name should decide instead.
 func judgePassword(f *model.Finding, nm *NameMatch, tokens []string, p *Profile, st state) bool {
 	owner := passwordOwner(tokens, st)
+	users := owner == pwOwn && !st.path && !st.setting // a column of users' own passwords
 	one := p.NonEmpty == 1
 	// count gives the values of a kind that could be typed: a single value
 	// must mix two kinds of character, so a mode or a number is no password.
@@ -334,6 +444,9 @@ func judgePassword(f *model.Finding, nm *NameMatch, tokens []string, p *Profile,
 		}
 	}
 
+	if all(pwMode)+all(pwNone) < p.NonEmpty {
+		plain += all(pwMode) // beside a password or a hash, login is one too
+	}
 	// Beside hashes, a one-kind token repeated across rows is a mark that
 	// stands in for a password (LOCKED, ldap). A path or a column without
 	// hashes, such as a login log, can hold one person's password many times.
@@ -354,9 +467,9 @@ func judgePassword(f *model.Finding, nm *NameMatch, tokens []string, p *Profile,
 		}
 		f.Reasons = append(f.Reasons, fmt.Sprintf("%d of %d sampled values aren't password hashes: plain text or reversible encryption",
 			plain, p.NonEmpty))
-		if owner == pwOwn && !st.path && !st.setting && nm.Category == model.CatPasswordHash {
+		if users && nm.Category == model.CatPasswordHash {
 			f.Note = appendNote(f.Note, "a copy hands out working passwords; this column stores plain text, "+
-				"so write the staging password as plain text too")
+				"so a staging password goes in as plain text too")
 			return true
 		}
 		f.Category, f.Mask = model.CatSecret, model.CatSecret.Info().Mask
@@ -390,6 +503,16 @@ func judgePassword(f *model.Finding, nm *NameMatch, tokens []string, p *Profile,
 			f.Note = appendNote(f.Note, "sampled values look like field names, placeholders or flags")
 		}
 		return true
+	case one && endsInPassword(tokens) && p.pw[pwToken][0]+all(pwDigits) == 1:
+		// One value of one kind of character that isn't a mode's word or a
+		// limit: a password if someone typed it, as sommerferien or 48151623.
+		// Only where the name ends in a password's word, since PasswordStatus
+		// and password_hash name something about one.
+		if !users {
+			f.Category, f.Mask = model.CatSecret, model.CatSecret.Info().Mask
+		}
+		f.Severity, f.Confidence = model.SeverityMedium, model.ConfidenceMedium
+		f.Note = appendNote(f.Note, "one sampled value, a single word or number: a password if someone typed it")
 	default:
 		f.Confidence = model.ConfidenceLow
 		f.Note = appendNote(f.Note, "sampled values don't match the password hash format")

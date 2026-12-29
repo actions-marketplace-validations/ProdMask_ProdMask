@@ -265,13 +265,13 @@ func TestScanDumpFiles(t *testing.T) {
 	}
 
 	// A cut one gives its report, judged by names in one pass, then exit 1,
-	// whatever --fail-on says.
+	// whatever --fail-on and --fail-except say.
 	cut := write("cut.sql.gz", whole[:len(whole)*2/3])
-	for _, failOn := range []string{"none", "high"} {
-		code, stdout, stderr = scanDump(t, "--dump", cut, "--fail-on", failOn)
+	for _, args := range [][]string{{"--fail-on", "none"}, {"--fail-on", "high"}, {"--fail-on", "high", "--fail-except", "the rest of the dump"}} {
+		code, stdout, stderr = scanDump(t, append([]string{"--dump", cut}, args...)...)
 		if code != ExitError || !strings.Contains(stdout, "dump file cut.sql.gz") || !strings.Contains(stdout, "Judged names only") ||
 			!strings.Contains(stdout, "(one pass)") || !strings.Contains(stderr, "the dump could not be read to its end") {
-			t.Errorf("a cut gzip dump (--fail-on %s): status %d, stderr %q\n%s", failOn, code, stderr, stdout)
+			t.Errorf("a cut gzip dump (%q): status %d, stderr %q\n%s", args, code, stderr, stdout)
 		}
 	}
 
@@ -318,6 +318,11 @@ func TestScanDumpFlags(t *testing.T) {
 		{[]string{"--meta-sample-rows", "20"}, ExitUsage, "--meta-sample-rows doesn't go with --dump"},
 		{[]string{"--config-out", filepath.Join(t.TempDir(), "c.yml")}, ExitUsage, "--config-out doesn't go with --dump"},
 		{[]string{"--dsn", ""}, ExitUsage, "--dsn doesn't go with --dump"},
+		{[]string{"--fail-except", "t.id"}, ExitUsage, "prodmask scan: the value of --fail-except isn't valid: with --dump it takes \"the rest of the dump\" and \"other Magento shops\"\n"},
+		{[]string{"--fail-except", "t.id", "--fail-except", "the rest of the dump"}, ExitUsage, "the value of --fail-except isn't valid"},
+		{[]string{"--fail-except", "the rest of the dump", "--fail-except", "t.id"}, ExitUsage, "the value of --fail-except isn't valid"},
+		{[]string{"--fail-except", ""}, ExitUsage, "the value of --fail-except isn't valid"},
+		{[]string{"--fail-except", "the rest of the dump", "--fail-except", "other Magento shops"}, ExitOK, ""},
 		{[]string{"--sample-rows", "0"}, ExitUsage, "--sample-rows"},
 		{[]string{"--out", existing}, ExitUsage, "already exists"},
 		{[]string{"--out", existing, "--force"}, ExitOK, ""},
@@ -336,6 +341,9 @@ func TestScanDumpFlags(t *testing.T) {
 		{[]string{"--dump", "-"}, "--dump needs a file's path"},
 		{[]string{"--dump", ""}, "--dump is empty"},
 		{[]string{"--database", "x"}, "--database goes with --dump"},
+		{[]string{"--fail-except", "the rest of the dump"}, "without --dump it takes \"the rest of the database\" and \"other Magento shops\""},
+		{[]string{"--fail-except", "the rest of the database", "--fail-except", "users"}, "without --dump it takes"},
+		{[]string{"--dump", "x.sql", "--fail-except", "the rest of the database"}, "with --dump it takes \"the rest of the dump\" and"},
 	} {
 		code, stdout, stderr := scanDump(t, c.args...)
 		if code != ExitUsage || stdout != "" || !strings.Contains(stderr, c.want) {
@@ -356,7 +364,9 @@ func TestScanDumpFlags(t *testing.T) {
 
 	// The usage text says what --dump reads and what it doesn't check.
 	_, _, help := run(New("1.2.3"), "scan", "-h")
-	for _, s := range []string{"-dump string", "-database string", "reads the file twice", "side effects", "IDENTIFIED BY"} {
+	for _, s := range []string{"-dump string", "-database string", "reads the file twice", "side effects", "IDENTIFIED BY",
+		"looks cut short, unless --fail-except \"the rest of the dump\" is given", "a failed or skipped read that could hide a finding",
+		"\"the rest of the database\", for a login", "\"the rest of the dump\", with --dump", "\"other Magento shops\", when the shops that aren't checked are only old copies"} {
 		if !strings.Contains(help, s) {
 			t.Errorf("scan -h has no %q", s)
 		}
@@ -557,7 +567,7 @@ func lineDiff(want, got string) string {
 // check.
 func TestScanDumpBodies(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join("..", "sqldump", "testdata", "real", "*.sql"))
-	if err != nil || len(files) != 2 {
+	if err != nil || len(files) != 3 {
 		t.Fatalf("snippets: %v, %v", files, err)
 	}
 	for _, f := range files {
